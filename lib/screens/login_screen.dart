@@ -187,14 +187,16 @@ class _LoginScreenState extends State<LoginScreen> {
                                 ),
                               ),
                               const SizedBox(width: 6),
-                              Text(
-                                context.tr('rememberMe'),
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  color: AppColors.dark,
+                              Expanded(
+                                child: Text(
+                                  context.tr('rememberMe'),
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    color: AppColors.dark,
+                                  ),
                                 ),
                               ),
-                              const Spacer(),
                               TextButton(
                                 onPressed: _busy
                                     ? null
