@@ -4,7 +4,11 @@ import 'package:flutter/services.dart';
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
 import 'archive_screen.dart';
+import 'bazar_screen.dart';
 import 'daily_screen.dart';
+import 'chats_screen.dart';
+import 'requests_screen.dart';
+import 'side_menu.dart';
 
 // ───────── Colors ─────────
 
@@ -221,6 +225,7 @@ class QuickActionCell extends StatelessWidget {
     required this.subtitle,
     required this.iconColor,
     required this.iconBackground,
+    this.onTap,
     super.key,
   });
 
@@ -229,9 +234,18 @@ class QuickActionCell extends StatelessWidget {
   final String subtitle;
   final Color iconColor;
   final Color iconBackground;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: _card(),
+    );
+  }
+
+  Widget _card() {
     return Container(
       constraints: const BoxConstraints(minHeight: 66),
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 10),
@@ -562,41 +576,47 @@ class HeaderIcon extends StatelessWidget {
   const HeaderIcon({
     required this.icon,
     this.showNotification = false,
+    this.onTap,
     super.key,
   });
 
   final IconData icon;
   final bool showNotification;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: 42,
-      height: 42,
-      decoration: BoxDecoration(
-        color: const Color(0x1FFFFFFF),
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: const Color(0x24FFFFFF)),
-      ),
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Icon(icon, size: 22, color: Colors.white),
-          if (showNotification)
-            Positioned(
-              top: 9,
-              right: 10,
-              child: Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFF6B6B),
-                  shape: BoxShape.circle,
-                  border: Border.all(color: MessLifeColors.navySecondary),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        width: 42,
+        height: 42,
+        decoration: BoxDecoration(
+          color: const Color(0x1FFFFFFF),
+          borderRadius: BorderRadius.circular(13),
+          border: Border.all(color: const Color(0x24FFFFFF)),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Icon(icon, size: 22, color: Colors.white),
+            if (showNotification)
+              Positioned(
+                top: 9,
+                right: 10,
+                child: Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFF6B6B),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: MessLifeColors.navySecondary),
+                  ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -647,11 +667,15 @@ class DashboardHeader extends StatelessWidget {
   const DashboardHeader({
     required this.firstName,
     required this.dateText,
+    this.onMenu,
     super.key,
   });
 
   final String firstName;
   final String dateText;
+
+  /// Called when the ☰ button is tapped (opens the side menu).
+  final VoidCallback? onMenu;
 
   static const double _overlap = 46;
 
@@ -686,13 +710,13 @@ class DashboardHeader extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  HeaderIcon(icon: Icons.menu_rounded),
-                  SizedBox(width: 12),
+                  HeaderIcon(icon: Icons.menu_rounded, onTap: onMenu),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
+                        const Text(
                           'MESSLIFE BD',
                           style: TextStyle(
                             color: Color(0x8CFFFFFF),
@@ -701,20 +725,20 @@ class DashboardHeader extends StatelessWidget {
                             letterSpacing: 0.9,
                           ),
                         ),
-                        SizedBox(height: 1),
+                        const SizedBox(height: 1),
                         Text(
                           firstName.isEmpty ? 'Welcome!' : 'Welcome, $firstName!',
-                          style: TextStyle(
+                          style: const TextStyle(
                             color: Colors.white,
                             fontSize: 21,
                             height: 1.15,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
-                        SizedBox(height: 2),
+                        const SizedBox(height: 2),
                         Text(
                           dateText,
-                          style: TextStyle(
+                          style: const TextStyle(
                             color: Color(0x8CFFFFFF),
                             fontSize: 11.5,
                             fontWeight: FontWeight.w500,
@@ -723,14 +747,14 @@ class DashboardHeader extends StatelessWidget {
                       ],
                     ),
                   ),
-                  HeaderIcon(
+                  const HeaderIcon(
                     icon: Icons.notifications_none_rounded,
                     showNotification: true,
                   ),
                 ],
               ),
-              SizedBox(height: 16),
-              Row(
+              const SizedBox(height: 16),
+              const Row(
                 children: [
                   Flexible(
                     child: HeaderPill(
@@ -788,8 +812,8 @@ class DashboardHeader extends StatelessWidget {
                   ),
                 ],
               ),
-              SizedBox(height: 16),
-              MessCostCard(),
+              const SizedBox(height: 16),
+              const MessCostCard(),
             ],
           ),
         ),
@@ -1411,6 +1435,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (mounted) setState(() => _firstName = name);
   }
 
+  void _openBazar() {
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const BazarScreen()),
+    );
+  }
+
   static String _todayText() {
     const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
     const months = [
@@ -1464,14 +1494,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         physics: const ClampingScrollPhysics(),
                         child: Column(
                           children: [
-                            DashboardHeader(firstName: _firstName, dateText: _todayText()),
+                            DashboardHeader(
+                              firstName: _firstName,
+                              dateText: _todayText(),
+                              onMenu: () => showSideMenu(context),
+                            ),
                             const SizedBox(height: 18),
                             _sectionHeader(
                               title: 'QUICK ACTIONS',
                               action: 'Recent activity',
                             ),
-                            const Padding(
-                              padding: EdgeInsets.symmetric(horizontal: 12),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
                               child: Row(
                                 children: [
                                   Expanded(
@@ -1479,13 +1513,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                       icon: Icons.shopping_basket_outlined,
                                       title: 'Bazar',
                                       subtitle: 'Add expense',
-                                      iconColor: Color(0xFFB56B0A),
+                                      iconColor: const Color(0xFFB56B0A),
                                       iconBackground:
                                       MessLifeColors.warningBackground,
+                                      onTap: _openBazar,
                                     ),
                                   ),
-                                  SizedBox(width: 8),
-                                  Expanded(
+                                  const SizedBox(width: 8),
+                                  const Expanded(
                                     child: QuickActionCell(
                                       icon: Icons.account_balance_wallet_outlined,
                                       title: 'Payment',
@@ -1592,9 +1627,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     );
                     return;
                   }
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Coming soon')),
-                  );
+                  if (index == 2) {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const RequestsScreen(),
+                      ),
+                    );
+                    return;
+                  }
+                  if (index == 3) {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const ChatsScreen()),
+                    );
+                    return;
+                  }
+                  if (index == 4) {
+                    _openBazar();
+                  }
                 },
               ),
             ],
