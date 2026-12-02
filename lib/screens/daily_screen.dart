@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'dashboard_screen.dart';
+import 'chats_screen.dart';
+import 'requests_screen.dart';
 
 // ───────── Model ─────────
 
@@ -148,6 +150,14 @@ class _DailyScreenState extends State<DailyScreen> {
   void _onNav(int index) {
     if (index == 0) {
       Navigator.of(context).pop();
+    } else if (index == 2) {
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const RequestsScreen()),
+      );
+    } else if (index == 3) {
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const ChatsScreen()),
+      );
     } else if (index != 1) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Coming soon')),
