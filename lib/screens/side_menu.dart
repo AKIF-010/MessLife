@@ -5,23 +5,33 @@ import 'package:flutter/material.dart';
 
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
-import 'archive_screen.dart';
+import 'account_screen.dart';
+import 'admin_panel_screen.dart';
 import 'dashboard_screen.dart';
 import 'guest_dashboard_screen.dart';
+import 'members_screen.dart';
+import 'monthly_summary_screen.dart';
+import 'rooms_seats_screen.dart';
+import 'settings_screen.dart';
+import 'shared_info_screen.dart';
+import 'statistics_screen.dart';
+import 'system_guide_screen.dart';
+import 'to_let_screen.dart';
 
 /// Height of DashboardBottomNavigation. The menu stops above it so the
 /// bottom bar stays visible, as in the design.
 const double _kNavHeight = 72;
 
 /// Opens the side menu. Call from the dashboard's menu (☰) button.
-Future<void> showSideMenu(BuildContext context) {
+/// [messName] is shown in the profile card ("Manager · <messName>").
+Future<void> showSideMenu(BuildContext context, {String? messName}) {
   return showGeneralDialog<void>(
     context: context,
     barrierDismissible: true,
     barrierLabel: 'Close menu',
     barrierColor: Colors.transparent,
     transitionDuration: const Duration(milliseconds: 280),
-    pageBuilder: (_, _, _) => const _SideMenuPanel(),
+    pageBuilder: (_, _, _) => _SideMenuPanel(messName: messName),
     transitionBuilder: (ctx, animation, _, child) {
       final curved = CurvedAnimation(
         parent: animation,
@@ -71,7 +81,9 @@ Future<void> showSideMenu(BuildContext context) {
 }
 
 class _SideMenuPanel extends StatefulWidget {
-  const _SideMenuPanel();
+  const _SideMenuPanel({this.messName});
+
+  final String? messName;
 
   @override
   State<_SideMenuPanel> createState() => _SideMenuPanelState();
@@ -119,11 +131,32 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
     messenger.showSnackBar(const SnackBar(content: Text('Coming soon')));
   }
 
-  void _openArchive() {
+  /// Closes the menu, then opens [page] on top of the dashboard.
+  void _open(Widget page) {
     final nav = Navigator.of(context);
     nav.pop();
-    nav.push(MaterialPageRoute(builder: (_) => const ArchiveScreen()));
+    nav.push(MaterialPageRoute(builder: (_) => page));
   }
+
+  void _openAdminPanel() => _open(const AdminPanelScreen());
+
+  void _openRooms() => _open(const RoomsSeatsScreen());
+
+  void _openAccount() => _open(const AccountScreen());
+
+  void _openSettings() => _open(const SettingsScreen());
+
+  void _openToLet() => _open(const ToLetScreen());
+
+  void _openMembers() => _open(const MembersScreen());
+
+  void _openSharedInfo() => _open(const SharedInfoScreen());
+
+  void _openMonthlySummary() => _open(const MonthlySummaryScreen());
+
+  void _openStatistics() => _open(const StatisticsScreen());
+
+  void _openGuide() => _open(const SystemGuideScreen());
 
   Future<void> _logout() async {
     final nav = Navigator.of(context);
@@ -175,17 +208,17 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
                           _MenuItem(
                             icon: Icons.shield_outlined,
                             label: 'Admin Panel',
-                            onTap: _soon,
+                            onTap: _openAdminPanel,
                           ),
                           _MenuItem(
                             icon: Icons.meeting_room_outlined,
                             label: 'Rooms & Seats',
-                            onTap: _soon,
+                            onTap: _openRooms,
                           ),
                           _MenuItem(
                             icon: Icons.account_balance_wallet_outlined,
                             label: 'Account',
-                            onTap: _soon,
+                            onTap: _openAccount,
                           ),
                           const _SectionLabel('GENERAL'),
                           _MenuItem(
@@ -203,33 +236,38 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
                           _MenuItem(
                             icon: Icons.home_work_outlined,
                             label: 'To-Let Posts',
-                            onTap: _soon,
+                            onTap: _openToLet,
                           ),
                           _MenuItem(
                             icon: Icons.group_outlined,
                             label: 'Members',
-                            onTap: _soon,
+                            onTap: _openMembers,
                           ),
                           _MenuItem(
                             icon: Icons.campaign_outlined,
                             label: 'Shared Info',
-                            onTap: _soon,
+                            onTap: _openSharedInfo,
                           ),
                           _MenuItem(
                             icon: Icons.description_outlined,
                             label: 'Monthly Summary',
-                            onTap: _openArchive,
+                            onTap: _openMonthlySummary,
                           ),
                           _MenuItem(
                             icon: Icons.bar_chart_rounded,
                             label: 'Statistics',
-                            onTap: _soon,
+                            onTap: _openStatistics,
                           ),
                           const _SectionLabel('APP'),
                           _MenuItem(
+                            icon: Icons.settings_outlined,
+                            label: 'Settings',
+                            onTap: _openSettings,
+                          ),
+                          _MenuItem(
                             icon: Icons.map_outlined,
                             label: 'System Guide',
-                            onTap: _soon,
+                            onTap: _openGuide,
                           ),
                           _MenuItem(
                             icon: Icons.logout_rounded,
@@ -266,6 +304,7 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
 
   Widget _header(BuildContext context) {
     final top = MediaQuery.paddingOf(context).top;
+    final messName = (widget.messName ?? '').trim();
 
     return Container(
       width: double.infinity,
@@ -324,8 +363,9 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
                 ],
               ),
               const SizedBox(height: 16),
+              // Profile card: tap to open Settings.
               GestureDetector(
-                onTap: _soon,
+                onTap: _openSettings,
                 child: Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
@@ -368,11 +408,11 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
                               ),
                             ),
                             const SizedBox(height: 2),
-                            const Text(
-                              'Manager · Al-Amin Mess',
+                            Text(
+                              'Manager · ${messName.isEmpty ? 'My Mess' : messName}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
+                              style: const TextStyle(
                                 color: Color(0xB3FFFFFF),
                                 fontSize: 11,
                               ),
@@ -511,8 +551,9 @@ class _MenuItem extends StatelessWidget {
                         style: TextStyle(
                           color: titleColor,
                           fontSize: 14,
-                          fontWeight:
-                          active || danger ? FontWeight.w800 : FontWeight.w600,
+                          fontWeight: active || danger
+                              ? FontWeight.w800
+                              : FontWeight.w600,
                         ),
                       ),
                     ),

@@ -2,6 +2,7 @@
 import 'dart:typed_data';
 
 import 'package:firebase_storage/firebase_storage.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
@@ -12,6 +13,7 @@ import '../services/auth_flow.dart';
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
 import '../widgets/common_widgets.dart';
+import '../widgets/image_crop_screen.dart';
 import '../widgets/phone_field.dart';
 
 /// Post-login registration, 3 steps:
@@ -301,11 +303,12 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             const SizedBox(height: 8),
-            ListTile(
-              leading: const Icon(Icons.photo_camera_outlined),
-              title: const Text('Take a photo'),
-              onTap: () => Navigator.pop(ctx, ImageSource.camera),
-            ),
+            if (!kIsWeb)
+              ListTile(
+                leading: const Icon(Icons.photo_camera_outlined),
+                title: const Text('Take a photo'),
+                onTap: () => Navigator.pop(ctx, ImageSource.camera),
+              ),
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('Choose from gallery'),
@@ -319,28 +322,56 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     if (source != null) await _pickDoc(source);
   }
 
+  /// Opens the in-app crop / rotate screen. Returns the cropped JPEG bytes,
+  /// or null when the user cancels.
+  Future<Uint8List?> _cropDoc(Uint8List source) {
+    return showImageCropScreen(context, source, title: 'Adjust document');
+  }
+
+  Future<void> _applyDoc(Uint8List bytes, String name) async {
+    if (bytes.lengthInBytes > 5 * 1024 * 1024) {
+      if (mounted) showAppSnack(context, 'Image is too large (max 5 MB)');
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _docBytes = bytes;
+      _docName = name;
+    });
+  }
+
   Future<void> _pickDoc(ImageSource source) async {
     try {
       final file = await _picker.pickImage(
         source: source,
-        maxWidth: 1600,
-        imageQuality: 80,
+        maxWidth: 2400,
+        imageQuality: 90,
       );
       if (file == null) return;
-      final bytes = await file.readAsBytes();
-      if (bytes.lengthInBytes > 5 * 1024 * 1024) {
-        if (mounted) showAppSnack(context, 'Image is too large (max 5 MB)');
-        return;
-      }
       if (!mounted) return;
-      setState(() {
-        _docBytes = bytes;
-        _docName = file.name;
-      });
+
+      final pickedBytes = await file.readAsBytes();
+      if (!mounted) return;
+      final cropped = await _cropDoc(pickedBytes);
+      if (cropped == null) return; // user cancelled the crop screen
+      await _applyDoc(cropped, 'id.jpg');
     } catch (_) {
       if (mounted) {
         showAppSnack(context, 'Could not open the photo. Check app permissions.');
       }
+    }
+  }
+
+  /// Re-crop / reposition the image that is already selected.
+  Future<void> _adjustDoc() async {
+    final current = _docBytes;
+    if (current == null || _saving) return;
+    try {
+      final cropped = await _cropDoc(current);
+      if (cropped == null) return;
+      await _applyDoc(cropped, 'id.jpg');
+    } catch (_) {
+      if (mounted) showAppSnack(context, 'Could not adjust the photo.');
     }
   }
 
@@ -414,25 +445,68 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: Image.memory(
-            bytes,
-            height: 170,
-            width: double.infinity,
-            fit: BoxFit.cover,
+        // Tap or double-tap the preview to crop / reposition again.
+        GestureDetector(
+          onTap: _adjustDoc,
+          onDoubleTap: _adjustDoc,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: Stack(
+              children: [
+                Image.memory(
+                  bytes,
+                  height: 170,
+                  width: double.infinity,
+                  fit: BoxFit.cover,
+                ),
+                Positioned(
+                  right: 8,
+                  bottom: 8,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.crop, size: 14, color: Colors.white),
+                        SizedBox(width: 4),
+                        Text(
+                          'Tap to adjust',
+                          style: TextStyle(color: Colors.white, fontSize: 11),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 6),
         Row(
           children: [
             TextButton.icon(
+              onPressed: _saving ? null : _adjustDoc,
+              icon: const Icon(Icons.crop_rotate_rounded, size: 18),
+              label: const Text('Adjust'),
+            ),
+            TextButton.icon(
               onPressed: _saving ? null : _chooseDocSource,
               icon: const Icon(Icons.swap_horiz_rounded, size: 18),
               label: const Text('Change'),
             ),
             TextButton.icon(
-              onPressed: _saving ? null : () => setState(() => _docBytes = null),
+              onPressed: _saving
+                  ? null
+                  : () => setState(() {
+                _docBytes = null;
+              }),
               icon: const Icon(Icons.delete_outline_rounded, size: 18),
               label: const Text('Remove'),
               style: TextButton.styleFrom(foregroundColor: AppColors.error),

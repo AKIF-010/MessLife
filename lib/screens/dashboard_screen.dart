@@ -1,12 +1,16 @@
+// File: lib/screens/dashboard_screen.dart
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../models/mess_info.dart';
 import '../services/auth_service.dart';
+import '../services/dashboard_service.dart';
 import '../services/user_service.dart';
-import 'archive_screen.dart';
 import 'bazar_screen.dart';
-import 'daily_screen.dart';
 import 'chats_screen.dart';
+import 'daily_screen.dart';
+import 'monthly_summary_screen.dart';
 import 'requests_screen.dart';
 import 'side_menu.dart';
 
@@ -86,6 +90,39 @@ ThemeData buildMessLifeTheme() {
   );
 }
 
+// ───────── Formatting helpers ─────────
+
+const _monthsFull = [
+  'January', 'February', 'March', 'April', 'May', 'June', 'July',
+  'August', 'September', 'October', 'November', 'December',
+];
+
+/// 12345 -> "৳12,345" (sign is ignored, use [_signed] for +/−).
+String _taka(int n) {
+  final s = n.abs().toString();
+  final b = StringBuffer();
+  for (var i = 0; i < s.length; i++) {
+    if (i > 0 && (s.length - i) % 3 == 0) b.write(',');
+    b.write(s[i]);
+  }
+  return '৳$b';
+}
+
+/// +৳1,930 / −৳1,271 / ৳0
+String _signed(int n) {
+  if (n == 0) return _taka(0);
+  return n < 0 ? '−${_taka(n)}' : '+${_taka(n)}';
+}
+
+String _meals(double v) => v % 1 == 0
+    ? v.toInt().toString()
+    : double.parse(v.toStringAsFixed(2)).toString();
+
+String _firstWord(String full) {
+  final t = full.trim();
+  return t.isEmpty ? '' : t.split(RegExp(r'\s+')).first;
+}
+
 // ───────── Model ─────────
 
 class MemberStat {
@@ -105,8 +142,7 @@ class MemberStat {
   final int balance;
   final bool isCurrentUser;
 
-  String get mealsText =>
-      meals % 1 == 0 ? meals.toInt().toString() : meals.toString();
+  String get mealsText => _meals(meals);
 }
 
 // ───────── Decorative rings (on gradient surfaces) ─────────
@@ -179,12 +215,15 @@ class MetricCell extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 5),
         child: Column(
           children: [
-            Text(
-              value,
-              style: TextStyle(
-                color: valueColor,
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                value,
+                style: TextStyle(
+                  color: valueColor,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                ),
               ),
             ),
             const SizedBox(height: 4),
@@ -357,12 +396,16 @@ class BalanceSummaryCell extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 8),
-          Text(
-            amount,
-            style: TextStyle(
-              color: foreground,
-              fontSize: 22,
-              fontWeight: FontWeight.w900,
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              amount,
+              style: TextStyle(
+                color: foreground,
+                fontSize: 22,
+                fontWeight: FontWeight.w900,
+              ),
             ),
           ),
           const SizedBox(height: 2),
@@ -422,12 +465,16 @@ class FinanceCell extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 8),
-          Text(
-            amount,
-            style: TextStyle(
-              color: amountColor,
-              fontSize: 24,
-              fontWeight: FontWeight.w900,
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              amount,
+              style: TextStyle(
+                color: amountColor,
+                fontSize: 24,
+                fontWeight: FontWeight.w900,
+              ),
             ),
           ),
           const SizedBox(height: 2),
@@ -458,7 +505,7 @@ class CostLine extends StatelessWidget {
   final String subtitle;
   final String amount;
 
-  /// Shown right after the title (e.g. the expand arrow on Utility).
+  /// Shown right after the title (e.g. an expand arrow).
   final IconData? trailingIcon;
 
   @override
@@ -516,6 +563,9 @@ class CostLine extends StatelessWidget {
   }
 }
 
+/// Sample utility breakdown. Not used by the dashboard any more (the real
+/// data only has a per-head total); still used by the Monthly Summary screen
+/// until that screen reads real data too.
 class UtilityBreakdown extends StatelessWidget {
   const UtilityBreakdown({super.key});
 
@@ -660,19 +710,28 @@ class StatusDot extends StatelessWidget {
   }
 }
 
-/// Gradient header with the Mess Cost card floating over its bottom edge.
-/// The card is part of the layout, so its height never has to be guessed:
-/// the gradient simply stops [_overlap] pixels above the bottom of the card.
+/// Gradient header. When [costCard] is given it floats over the bottom edge
+/// of the gradient (the card is part of the layout, so its height never has
+/// to be guessed: the gradient stops [_overlap] pixels above the card's
+/// bottom). Without a card the gradient simply wraps the pills.
 class DashboardHeader extends StatelessWidget {
   const DashboardHeader({
     required this.firstName,
     required this.dateText,
+    required this.messName,
+    this.memberCount,
+    this.costCard,
     this.onMenu,
     super.key,
   });
 
   final String firstName;
   final String dateText;
+  final String messName;
+
+  /// Null while loading: the members pill is hidden.
+  final int? memberCount;
+  final Widget? costCard;
 
   /// Called when the ☰ button is tapped (opens the side menu).
   final VoidCallback? onMenu;
@@ -689,7 +748,7 @@ class DashboardHeader extends StatelessWidget {
           left: 0,
           right: 0,
           top: 0,
-          bottom: _overlap,
+          bottom: costCard == null ? 0 : _overlap,
           child: Container(
             decoration: const BoxDecoration(
               gradient: MessLifeColors.headerGradient,
@@ -728,6 +787,8 @@ class DashboardHeader extends StatelessWidget {
                         const SizedBox(height: 1),
                         Text(
                           firstName.isEmpty ? 'Welcome!' : 'Welcome, $firstName!',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 21,
@@ -754,29 +815,29 @@ class DashboardHeader extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 16),
-              const Row(
+              Row(
                 children: [
                   Flexible(
                     child: HeaderPill(
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          StatusDot(),
-                          SizedBox(width: 6),
+                          const StatusDot(),
+                          const SizedBox(width: 6),
                           Flexible(
                             child: Text(
-                              'Al-Amin Mess',
+                              messName,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
+                              style: const TextStyle(
                                 color: Colors.white,
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
                           ),
-                          SizedBox(width: 6),
-                          Text(
+                          const SizedBox(width: 6),
+                          const Text(
                             'Active',
                             style: TextStyle(
                               color: MessLifeColors.mint,
@@ -788,32 +849,35 @@ class DashboardHeader extends StatelessWidget {
                       ),
                     ),
                   ),
-                  SizedBox(width: 8),
-                  HeaderPill(
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.people_outline,
-                          size: 14,
-                          color: Color(0xB3FFFFFF),
-                        ),
-                        SizedBox(width: 5),
-                        Text(
-                          '12 Members',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
+                  if (memberCount != null) ...[
+                    const SizedBox(width: 8),
+                    HeaderPill(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.people_outline,
+                            size: 14,
+                            color: Color(0xB3FFFFFF),
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 5),
+                          Text(
+                            '$memberCount ${memberCount == 1 ? 'Member' : 'Members'}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
               const SizedBox(height: 16),
-              const MessCostCard(),
+              if (costCard != null) costCard!,
+              if (costCard == null) const SizedBox(height: 4),
             ],
           ),
         ),
@@ -823,7 +887,20 @@ class DashboardHeader extends StatelessWidget {
 }
 
 class MessCostCard extends StatelessWidget {
-  const MessCostCard({super.key});
+  const MessCostCard({
+    required this.bazar,
+    required this.meals,
+    required this.mealRate,
+    required this.deposit,
+    required this.net,
+    super.key,
+  });
+
+  final double bazar;
+  final double meals;
+  final double mealRate;
+  final int deposit;
+  final int net;
 
   @override
   Widget build(BuildContext context) {
@@ -841,10 +918,10 @@ class MessCostCard extends StatelessWidget {
         ],
       ),
       clipBehavior: Clip.antiAlias,
-      child: const RingsOverlay(
+      child: RingsOverlay(
         child: Column(
           children: [
-            Padding(
+            const Padding(
               padding: EdgeInsets.symmetric(horizontal: 14, vertical: 9),
               child: Row(
                 children: [
@@ -869,29 +946,34 @@ class MessCostCard extends StatelessWidget {
                 ],
               ),
             ),
-            Divider(height: 1, color: Color(0x1AFFFFFF)),
+            const Divider(height: 1, color: Color(0x1AFFFFFF)),
             Row(
               children: [
                 MetricCell(
                   label: 'BAZAR',
-                  value: '৳10,740',
-                  valueColor: Color(0xFFFF6B6B),
+                  value: _taka(bazar.round()),
+                  valueColor: const Color(0xFFFF6B6B),
                 ),
-                VerticalDividerCell(),
-                MetricCell(label: 'MEALS', value: '171.5'),
-                VerticalDividerCell(),
-                MetricCell(label: 'MEAL RATE', value: '৳53.47'),
+                const VerticalDividerCell(),
+                MetricCell(label: 'MEALS', value: _meals(meals)),
+                const VerticalDividerCell(),
+                MetricCell(
+                  label: 'MEAL RATE',
+                  value: '৳${mealRate.toStringAsFixed(2)}',
+                ),
               ],
             ),
-            Divider(height: 1, color: Color(0x1AFFFFFF)),
+            const Divider(height: 1, color: Color(0x1AFFFFFF)),
             Row(
               children: [
-                MetricCell(label: 'TOTAL DEPOSIT', value: '৳11,100'),
-                VerticalDividerCell(),
+                MetricCell(label: 'TOTAL DEPOSIT', value: _taka(deposit)),
+                const VerticalDividerCell(),
                 MetricCell(
                   label: 'NET BALANCE',
-                  value: '+৳1,930',
-                  valueColor: MessLifeColors.mint,
+                  value: _signed(net),
+                  valueColor: net >= 0
+                      ? MessLifeColors.mint
+                      : const Color(0xFFFF6B6B),
                 ),
               ],
             ),
@@ -1044,7 +1126,7 @@ class _MemberCountChip extends StatelessWidget {
         border: Border.all(color: const Color(0x24FFFFFF)),
       ),
       child: Text(
-        '$count members',
+        '$count ${count == 1 ? 'member' : 'members'}',
         style: const TextStyle(
           color: Colors.white,
           fontSize: 12,
@@ -1163,7 +1245,9 @@ class MemberTableRow extends StatelessWidget {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    member.name.isEmpty ? '?' : member.name.substring(0, 1),
+                    member.name.isEmpty
+                        ? '?'
+                        : member.name.characters.first.toUpperCase(),
                     style: TextStyle(
                       color: member.isCurrentUser
                           ? Colors.white
@@ -1209,9 +1293,9 @@ class MemberTableRow extends StatelessWidget {
           Expanded(
             child: RightCell(member.mealsText, weight: FontWeight.w500),
           ),
-          Expanded(child: RightCell('৳${member.cost}')),
+          Expanded(child: RightCell(_taka(member.cost))),
           Expanded(
-            child: RightCell('৳${member.paid}', color: MessLifeColors.primary),
+            child: RightCell(_taka(member.paid), color: MessLifeColors.primary),
           ),
           Expanded(
             child: Align(
@@ -1224,14 +1308,19 @@ class MemberTableRow extends StatelessWidget {
                       : MessLifeColors.dangerBackground,
                   borderRadius: BorderRadius.circular(99),
                 ),
-                child: Text(
-                  '${positive ? '+' : '−'}৳${member.balance.abs()}',
-                  style: TextStyle(
-                    color: positive
-                        ? MessLifeColors.success
-                        : MessLifeColors.danger,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w800,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    member.balance == 0
+                        ? _taka(0)
+                        : '${positive ? '+' : '−'}${_taka(member.balance)}',
+                    style: TextStyle(
+                      color: positive
+                          ? MessLifeColors.success
+                          : MessLifeColors.danger,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
               ),
@@ -1264,6 +1353,7 @@ class DashboardBottomNavigation extends StatelessWidget {
   final int selectedIndex;
   final ValueChanged<int> onSelected;
 
+  // TODO: badge counts are placeholders until Daily / Requests are live.
   static const _items = [
     _NavItem(Icons.home_outlined, Icons.home_rounded, 'Home'),
     _NavItem(Icons.restaurant_menu, Icons.restaurant_menu, 'Daily', badge: 5),
@@ -1390,7 +1480,13 @@ class DashboardBottomNavigation extends StatelessWidget {
 // ───────── Screen ─────────
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  /// [mess] is the user's mess as already known by the caller (for example
+  /// HomeScreen). It is only used for the header name / member count while the
+  /// real figures load; every number on the screen comes from
+  /// [DashboardService].
+  const DashboardScreen({this.mess, super.key});
+
+  final MessInfo? mess;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -1398,16 +1494,23 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   int selectedNavigationIndex = 0;
-  bool utilityExpanded = false;
   final _scroll = ScrollController();
 
   /// First name of the signed-in user (from Firestore users/{uid}).
   String _firstName = '';
 
+  MessInfo? get _m => widget.mess;
+
+  /// Everything below comes from DashboardService (null = not loaded / no mess).
+  DashboardData? _data;
+  bool _loading = true;
+  Object? _error;
+
   @override
   void initState() {
     super.initState();
     _loadProfile();
+    _load();
   }
 
   @override
@@ -1418,7 +1521,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   String _fallbackName() {
     final dn = (AuthService.instance.currentUser?.displayName ?? '').trim();
-    return dn.isEmpty ? '' : dn.split(RegExp(r'\s+')).first;
+    return _firstWord(dn);
   }
 
   Future<void> _loadProfile() async {
@@ -1435,41 +1538,79 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (mounted) setState(() => _firstName = name);
   }
 
-  void _openBazar() {
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const BazarScreen()),
-    );
+  /// Loads this month's mess figures. Pull down to refresh; also runs again
+  /// when you come back from another screen (a bazar entry, a deposit...).
+  Future<void> _load() async {
+    final user = AuthService.instance.currentUser;
+    if (user == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    if (mounted && _data == null) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final d = await DashboardService.instance.load(user);
+      if (!mounted) return;
+      setState(() {
+        _data = d;
+        _loading = false;
+        _error = null;
+      });
+    } catch (e) {
+      debugPrint('Dashboard load failed: $e');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e;
+      });
+      if (_data != null) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(content: Text("Couldn't refresh. Showing last data.")),
+          );
+      }
+    }
   }
+
+  /// Opens a screen on top of the dashboard and refreshes when it closes.
+  void _push(Widget page) {
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => page))
+        .then((_) {
+      if (mounted) _load();
+    });
+  }
+
+  void _openBazar() => _push(const BazarScreen());
+  void _openSummary() => _push(const MonthlySummaryScreen());
 
   static String _todayText() {
     const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    const months = [
-      'January', 'February', 'March', 'April', 'May', 'June', 'July',
-      'August', 'September', 'October', 'November', 'December',
-    ];
     final n = DateTime.now();
-    return '${days[n.weekday - 1]}, ${n.day} ${months[n.month - 1]} ${n.year}';
+    return '${days[n.weekday - 1]}, ${n.day} ${_monthsFull[n.month - 1]} ${n.year}';
   }
 
-  // Other members are still sample data until mess membership is built.
-  // The current-user row uses the real signed-in user's first name.
-  List<MemberStat> get members => [
-    const MemberStat('Solikath', 33.5, 1791, 1919, 128),
-    const MemberStat('Sourov', 7, 374, 248, -239),
-    const MemberStat('Saiful', 31.5, 1684, 1500, 184),
-    const MemberStat('Mushfiq', 32.5, 1737, 1868, 190),
-    MemberStat(
-      _firstName.isEmpty ? 'You' : _firstName,
-      33.5,
-      1791,
-      1992,
-      201,
-      isCurrentUser: true,
-    ),
+  List<MemberStat> _memberStats(DashboardData d) => [
+    for (final m in d.members)
+      MemberStat(
+        _firstWord(m.name),
+        m.meals,
+        m.cost,
+        m.paid,
+        m.balance,
+        isCurrentUser: m.isMe,
+      ),
   ];
 
   @override
   Widget build(BuildContext context) {
+    final d = _data;
+
     return Theme(
       data: buildMessLifeTheme(),
       child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -1489,112 +1630,49 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       // No bounce / stretch at the top and bottom.
                       behavior: ScrollConfiguration.of(context)
                           .copyWith(overscroll: false),
-                      child: SingleChildScrollView(
-                        controller: _scroll,
-                        physics: const ClampingScrollPhysics(),
-                        child: Column(
-                          children: [
-                            DashboardHeader(
-                              firstName: _firstName,
-                              dateText: _todayText(),
-                              onMenu: () => showSideMenu(context),
-                            ),
-                            const SizedBox(height: 18),
-                            _sectionHeader(
-                              title: 'QUICK ACTIONS',
-                              action: 'Recent activity',
-                            ),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: QuickActionCell(
-                                      icon: Icons.shopping_basket_outlined,
-                                      title: 'Bazar',
-                                      subtitle: 'Add expense',
-                                      iconColor: const Color(0xFFB56B0A),
-                                      iconBackground:
-                                      MessLifeColors.warningBackground,
-                                      onTap: _openBazar,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  const Expanded(
-                                    child: QuickActionCell(
-                                      icon: Icons.account_balance_wallet_outlined,
-                                      title: 'Payment',
-                                      subtitle: 'Record money',
-                                      iconColor: MessLifeColors.information,
-                                      iconBackground:
-                                      MessLifeColors.informationBackground,
-                                    ),
-                                  ),
-                                  SizedBox(width: 8),
-                                  Expanded(
-                                    child: QuickActionCell(
-                                      icon: Icons.bar_chart_rounded,
-                                      title: 'Summary',
-                                      subtitle: 'View month',
-                                      iconColor: MessLifeColors.primary,
-                                      iconBackground: MessLifeColors.mintTint,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 14),
-                            const Padding(
-                              padding: EdgeInsets.symmetric(horizontal: 12),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: BalanceSummaryCell(
-                                      label: 'EXTRA CREDIT',
-                                      amount: '+৳18,021',
-                                      memberText: '6 members',
-                                      icon: Icons.trending_up_rounded,
-                                      foreground: MessLifeColors.success,
-                                      background: MessLifeColors.successBackground,
-                                    ),
-                                  ),
-                                  SizedBox(width: 8),
-                                  Expanded(
-                                    child: BalanceSummaryCell(
-                                      label: 'OVERDUE',
-                                      amount: '৳1,768',
-                                      memberText: '1 member',
-                                      icon: Icons.error_outline_rounded,
-                                      foreground: MessLifeColors.danger,
-                                      background: MessLifeColors.dangerBackground,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 14),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
-                              child: MemberStatsCard(
-                                members: members,
-                                onViewReport: () => Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) => const ArchiveScreen(),
-                                  ),
+                      child: RefreshIndicator(
+                        color: MessLifeColors.primary,
+                        edgeOffset: MediaQuery.paddingOf(context).top + 24,
+                        onRefresh: _load,
+                        child: SingleChildScrollView(
+                          controller: _scroll,
+                          physics: const AlwaysScrollableScrollPhysics(
+                            parent: ClampingScrollPhysics(),
+                          ),
+                          child: Column(
+                            children: [
+                              DashboardHeader(
+                                firstName: _firstName,
+                                dateText: _todayText(),
+                                messName: d?.messName ??
+                                    _m?.name ??
+                                    (_loading ? 'Loading…' : 'No mess'),
+                                memberCount:
+                                d?.members.length ?? _m?.memberCount,
+                                costCard: d == null
+                                    ? null
+                                    : MessCostCard(
+                                  bazar: d.bazarTotal,
+                                  meals: d.totalMeals,
+                                  mealRate: d.mealRate,
+                                  deposit: d.totalDeposit,
+                                  net: d.net,
+                                ),
+                                onMenu: () => showSideMenu(
+                                  context,
+                                  messName: d?.messName ?? _m?.name,
                                 ),
                               ),
-                            ),
-                            const SizedBox(height: 14),
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 22),
-                              child: _buildMyCostCard(),
-                            ),
-                          ],
+                              const SizedBox(height: 18),
+                              if (d == null) _stateCard() else ..._content(d),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                    // Status bar area: transparent at the top (header shows through),
-                    // solid once scrolled, so content never mixes with the clock.
+                    // Status bar area: transparent at the top (header shows
+                    // through), solid once scrolled, so content never mixes
+                    // with the clock.
                     Positioned(
                       top: 0,
                       left: 0,
@@ -1620,29 +1698,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
               DashboardBottomNavigation(
                 selectedIndex: selectedNavigationIndex,
                 onSelected: (index) {
-                  if (index == 0) return; // already on Home
-                  if (index == 1) {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const DailyScreen()),
-                    );
-                    return;
-                  }
-                  if (index == 2) {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const RequestsScreen(),
-                      ),
-                    );
-                    return;
-                  }
-                  if (index == 3) {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const ChatsScreen()),
-                    );
-                    return;
-                  }
-                  if (index == 4) {
-                    _openBazar();
+                  switch (index) {
+                    case 0:
+                      return; // already on Home
+                    case 1:
+                      _push(const DailyScreen());
+                    case 2:
+                      _push(const RequestsScreen());
+                    case 3:
+                      _push(const ChatsScreen());
+                    case 4:
+                      _openBazar();
                   }
                 },
               ),
@@ -1651,6 +1717,169 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ),
       ),
     );
+  }
+
+  /// Loading / error / "not in a mess" placeholder under the header.
+  Widget _stateCard() {
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 60),
+        child: CircularProgressIndicator(color: MessLifeColors.primary),
+      );
+    }
+
+    final failed = _error != null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 20, 12, 22),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(22),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: MessLifeColors.border),
+        ),
+        child: Column(
+          children: [
+            Icon(
+              failed ? Icons.cloud_off_rounded : Icons.home_work_outlined,
+              size: 34,
+              color: MessLifeColors.primary,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              failed ? "Couldn't load your mess" : "You're not in a mess yet",
+              style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: MessLifeColors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              failed
+                  ? 'Check your connection and try again.'
+                  : 'Create a mess or join one with a mess code to see your '
+                  'dashboard.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13,
+                color: MessLifeColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 14),
+            OutlinedButton.icon(
+              onPressed: _load,
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: const Text('Retry'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: MessLifeColors.primary,
+                side: const BorderSide(color: MessLifeColors.border),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _content(DashboardData d) {
+    final credit = d.members.where((m) => m.balance > 0).toList();
+    final due = d.members.where((m) => m.balance < 0).toList();
+    final creditSum = credit.fold<int>(0, (s, m) => s + m.balance);
+    final dueSum = due.fold<int>(0, (s, m) => s - m.balance);
+
+    String count(int n) => '$n ${n == 1 ? 'member' : 'members'}';
+
+    return [
+      _sectionHeader(title: 'QUICK ACTIONS', action: 'Recent activity'),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          children: [
+            Expanded(
+              child: QuickActionCell(
+                icon: Icons.shopping_basket_outlined,
+                title: 'Bazar',
+                subtitle: 'Add expense',
+                iconColor: const Color(0xFFB56B0A),
+                iconBackground: MessLifeColors.warningBackground,
+                onTap: _openBazar,
+              ),
+            ),
+            const SizedBox(width: 8),
+            const Expanded(
+              child: QuickActionCell(
+                icon: Icons.account_balance_wallet_outlined,
+                title: 'Payment',
+                subtitle: 'Record money',
+                iconColor: MessLifeColors.information,
+                iconBackground: MessLifeColors.informationBackground,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: QuickActionCell(
+                icon: Icons.bar_chart_rounded,
+                title: 'Summary',
+                subtitle: 'View month',
+                iconColor: MessLifeColors.primary,
+                iconBackground: MessLifeColors.mintTint,
+                onTap: _openSummary,
+              ),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          children: [
+            Expanded(
+              child: BalanceSummaryCell(
+                label: 'EXTRA CREDIT',
+                amount: creditSum > 0 ? '+${_taka(creditSum)}' : _taka(0),
+                memberText: count(credit.length),
+                icon: Icons.trending_up_rounded,
+                foreground: MessLifeColors.success,
+                background: MessLifeColors.successBackground,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: BalanceSummaryCell(
+                label: 'OVERDUE',
+                amount: _taka(dueSum),
+                memberText: count(due.length),
+                icon: Icons.error_outline_rounded,
+                foreground: MessLifeColors.danger,
+                background: MessLifeColors.dangerBackground,
+              ),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: MemberStatsCard(
+          members: _memberStats(d),
+          onViewReport: _openSummary,
+        ),
+      ),
+      if (d.me != null) ...[
+        const SizedBox(height: 14),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 22),
+          child: _buildMyCostCard(d, d.me!),
+        ),
+      ] else
+        const SizedBox(height: 22),
+    ];
   }
 
   Widget _sectionHeader({required String title, required String action}) {
@@ -1681,7 +1910,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildMyCostCard() {
+  Widget _buildMyCostCard(DashboardData d, MemberFigures me) {
+    final now = DateTime.now();
+    final bal = me.balance;
+    final balColor = bal < 0 ? MessLifeColors.danger : MessLifeColors.primary;
+    final notAllocated = 'Seat not allocated yet';
+
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
       decoration: BoxDecoration(
@@ -1698,19 +1932,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ),
       child: Column(
         children: [
-          const Row(
+          Row(
             children: [
-              DecoratedBox(
+              const DecoratedBox(
                 decoration: BoxDecoration(
                   color: MessLifeColors.primary,
                   borderRadius: BorderRadius.all(Radius.circular(4)),
                 ),
                 child: SizedBox(width: 4, height: 16),
               ),
-              SizedBox(width: 8),
+              const SizedBox(width: 8),
               Text(
-                'MY COST — NOVEMBER 2026',
-                style: TextStyle(
+                'MY COST — ${_monthsFull[now.month - 1].toUpperCase()} ${now.year}',
+                style: const TextStyle(
                   color: MessLifeColors.textPrimary,
                   fontSize: 12,
                   fontWeight: FontWeight.w800,
@@ -1720,61 +1954,56 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ],
           ),
           const SizedBox(height: 14),
-          const Row(
+          Row(
             children: [
               Expanded(
                 child: FinanceCell(
                   label: 'MY DEPOSIT',
-                  amount: '৳5,000',
+                  amount: _taka(me.paid),
                   caption: 'Paid this month',
                   background: MessLifeColors.alternateSurface,
                   amountColor: MessLifeColors.navy,
                 ),
               ),
-              SizedBox(width: 10),
+              const SizedBox(width: 10),
               Expanded(
                 child: FinanceCell(
                   label: 'MY CURRENT BALANCE',
-                  amount: '+৳229',
-                  caption: 'Credit available',
-                  background: MessLifeColors.mintTint,
-                  amountColor: MessLifeColors.primary,
-                  borderColor: MessLifeColors.mint,
+                  amount: _signed(bal),
+                  caption: bal > 0
+                      ? 'Credit available'
+                      : bal < 0
+                      ? 'Amount due'
+                      : 'All settled',
+                  background: bal < 0
+                      ? MessLifeColors.dangerBackground
+                      : MessLifeColors.mintTint,
+                  amountColor: balColor,
+                  borderColor: bal < 0
+                      ? const Color(0xFFF3C2C4)
+                      : MessLifeColors.mint,
                 ),
               ),
             ],
           ),
           const SizedBox(height: 8),
-          const CostLine(
+          CostLine(
             title: 'Seat Rent',
-            subtitle: 'fixed monthly rent',
-            amount: '৳2,500',
+            subtitle: me.allocated ? 'fixed monthly rent' : notAllocated,
+            amount: _taka(me.rent),
           ),
           const Divider(height: 1),
-          InkWell(
-            onTap: () => setState(() => utilityExpanded = !utilityExpanded),
-            child: CostLine(
-              title: 'Utility',
-              subtitle: 'per head share',
-              amount: '৳480',
-              trailingIcon: utilityExpanded
-                  ? Icons.keyboard_arrow_up
-                  : Icons.keyboard_arrow_down,
-            ),
-          ),
-          AnimatedCrossFade(
-            duration: const Duration(milliseconds: 250),
-            crossFadeState: utilityExpanded
-                ? CrossFadeState.showSecond
-                : CrossFadeState.showFirst,
-            firstChild: const SizedBox(width: double.infinity),
-            secondChild: const UtilityBreakdown(),
+          CostLine(
+            title: 'Utility',
+            subtitle: me.allocated ? 'per head share' : notAllocated,
+            amount: _taka(me.utility),
           ),
           const Divider(height: 1),
-          const CostLine(
+          CostLine(
             title: 'Meal Cost',
-            subtitle: '33.5 meals × ৳53.47',
-            amount: '৳1,791',
+            subtitle:
+            '${_meals(me.meals)} meals × ৳${d.mealRate.toStringAsFixed(2)}',
+            amount: _taka(me.mealCost),
           ),
           const SizedBox(height: 16),
           Container(
@@ -1790,12 +2019,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ],
             ),
             clipBehavior: Clip.antiAlias,
-            child: const RingsOverlay(
+            child: RingsOverlay(
               child: Padding(
-                padding: EdgeInsets.all(18),
+                padding: const EdgeInsets.all(18),
                 child: Row(
                   children: [
-                    Expanded(
+                    const Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -1819,14 +2048,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         ],
                       ),
                     ),
-                    Text(
-                      '৳4,771',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 30,
-                        height: 1,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: -0.5,
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          _taka(me.cost),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 30,
+                            height: 1,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: -0.5,
+                          ),
+                        ),
                       ),
                     ),
                   ],

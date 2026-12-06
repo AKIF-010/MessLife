@@ -9,6 +9,7 @@ environment:
   sdk: ^3.13.4
 
 dependencies:
+  image_cropper: ^8.0.2   # use the latest version
   flutter:
     sdk: flutter
   flutter_web_plugins:
@@ -23,6 +24,8 @@ dependencies:
   google_fonts: ^9.0.0
   image_picker: ^1.2.4
   firebase_storage: ^13.6.1
+  crop_your_image: ^1.1.0
+  image: ^4.2.0
 
 dev_dependencies:
   flutter_test:

@@ -1,6 +1,7 @@
 // File: lib/screens/chats_screen.dart
 import 'package:flutter/material.dart';
 
+import 'bazar_screen.dart';
 import 'daily_screen.dart';
 import 'dashboard_screen.dart';
 import 'requests_screen.dart';
@@ -226,6 +227,10 @@ class _ChatsScreenState extends State<ChatsScreen> {
         );
       case 3:
         break; // already here
+      case 4:
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const BazarScreen()),
+        );
       default:
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Coming soon')),

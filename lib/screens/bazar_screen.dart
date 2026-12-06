@@ -2,7 +2,6 @@
 import 'dart:ui' show PathMetric;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
@@ -37,32 +36,6 @@ const _monthsFull = [
   'January', 'February', 'March', 'April', 'May', 'June', 'July',
   'August', 'September', 'October', 'November', 'December',
 ];
-
-/// Week starts on Saturday (Bangladesh).
-const _weekdays = [
-  'Saturday',
-  'Sunday',
-  'Monday',
-  'Tuesday',
-  'Wednesday',
-  'Thursday',
-  'Friday',
-];
-
-/// DateTime.weekday (Mon=1..Sun=7) -> index in [_weekdays].
-int _routineIndex(DateTime d) => (d.weekday + 1) % 7;
-
-/// Date without the time part.
-DateTime _dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
-
-/// Sample-data helper: a date [n] days before today.
-DateTime _daysAgo(int n) {
-  final t = DateTime.now();
-  return DateTime(t.year, t.month, t.day - n);
-}
-
-/// "12", "12.5", " 12 " -> 12 (rounded). Invalid -> 0.
-int _parsePrice(String s) => (double.tryParse(s.trim()) ?? 0).round();
 
 String _taka(int n) {
   final s = n.abs().toString();
@@ -102,6 +75,7 @@ const _pastelFallback = <(Color, Color)>[
 const _solid = <String, Color>{
   'Akif': Color(0xFF7C3AED),
   'Rakib': Color(0xFF0E96A6),
+  'Sumon': Color(0xFF14784F),
   'Solikath': Color(0xFF8E24AA),
   'Sourov': Color(0xFFE85D04),
   'Saiful': Color(0xFF1B5E20),
@@ -153,9 +127,6 @@ class _Entry {
   final List<String> members; // full names
   final List<_Line> lines;
   int get total => lines.fold(0, (s, l) => s + l.price);
-
-  /// Each member's share when several members shopped together.
-  int get share => members.isEmpty ? total : (total / members.length).round();
 }
 
 const _allMembers = [
@@ -181,53 +152,37 @@ class _BazarScreenState extends State<BazarScreen> {
   int _tab = 0; // 0 = Bazar, 1 = Routine
   String _me = 'You';
 
-  // TODO: take this from the user's role (UserService) once it exists.
-  final bool _isManager = true;
-
-  // Weekly bazar duty, Saturday first. Sample data until it is stored in
-  // Firestore.
-  final List<List<String>> _routine = [
-    ['Rakib Hasan', 'Sourov Ahmed'], // Saturday
-    ['Akif Hossain'], // Sunday
-    ['Saiful Alam', 'Mushfiq Ullah'], // Monday
-    ['Maruf Hossain'], // Tuesday
-    ['Solikath Islam', 'Sourov Ahmed'], // Wednesday
-    ['Rakib Hasan'], // Thursday
-    ['Akif Hossain'], // Friday
-  ];
-
   // Sample data until bazar is stored in Firestore.
   final List<_ShopItem> _list = [
     _ShopItem('চাল (Rice)', 'Rakib'),
-    _ShopItem('ডাল (Lentils)', 'Saiful'),
+    _ShopItem('ডাল (Lentils)', 'Sumon'),
     _ShopItem('সয়াবিন তেল', 'Rakib'),
     _ShopItem('পেঁয়াজ (Onion)', 'Akif'),
-    _ShopItem('মুরগি (Chicken)', 'Saiful'),
+    _ShopItem('মুরগি (Chicken)', 'Sumon'),
   ];
 
-  // Sample data (dates are relative to today so "this month" works).
   final List<_Entry> _entries = [
-    _Entry(date: _daysAgo(0), members: ['Maruf Hossain'], lines: const [
+    _Entry(date: DateTime(2026, 8, 18), members: ['Maruf Hossain'], lines: const [
       _Line('Rice', '5 kg', 350),
       _Line('Lentils', '1 kg', 140),
       _Line('Oil', '2 L', 330),
       _Line('Onion', '2 kg', 100),
     ]),
-    _Entry(date: _daysAgo(3), members: ['Rakib Hasan'], lines: const [
+    _Entry(date: DateTime(2026, 8, 15), members: ['Rakib Hasan'], lines: const [
       _Line('Chicken', '2 kg', 560),
       _Line('Potato', '3 kg', 90),
       _Line('Egg', '1 dozen', 140),
       _Line('Tomato', '1 kg', 80),
       _Line('Fish', '1 kg', 230),
     ]),
-    _Entry(date: _daysAgo(6), members: ['Mushfiq Ullah'], lines: const [
+    _Entry(date: DateTime(2026, 8, 12), members: ['Mushfiq Ullah'], lines: const [
       _Line('Beef', '1 kg', 800),
       _Line('Rice', '5 kg', 350),
       _Line('Onion', '2 kg', 110),
       _Line('Garlic', '0.5 kg', 60),
       _Line('Spices', '1 pack', 60),
     ]),
-    _Entry(date: _daysAgo(9), members: ['Saiful Alam'], lines: const [
+    _Entry(date: DateTime(2026, 8, 9), members: ['Saiful Alam'], lines: const [
       _Line('Lentils', '1 kg', 140),
       _Line('Onion', '2 kg', 100),
       _Line('Potato', '2 kg', 60),
@@ -235,7 +190,7 @@ class _BazarScreenState extends State<BazarScreen> {
       _Line('Rice', '5 kg', 350),
       _Line('Fish', '1 kg', 170),
     ]),
-    _Entry(date: _daysAgo(12), members: ['Akif Hossain'], lines: const [
+    _Entry(date: DateTime(2026, 8, 6), members: ['Akif Hossain'], lines: const [
       _Line('Chicken', '2 kg', 560),
       _Line('Oil', '2 L', 330),
       _Line('Rice', '10 kg', 560),
@@ -243,7 +198,7 @@ class _BazarScreenState extends State<BazarScreen> {
       _Line('Salt', '1 kg', 45),
     ]),
     _Entry(
-      date: _daysAgo(15),
+      date: DateTime(2026, 8, 3),
       members: ['Sourov Ahmed', 'Mushfiq Ullah'],
       lines: const [
         _Line('Lentils', '1 kg', 140),
@@ -252,7 +207,7 @@ class _BazarScreenState extends State<BazarScreen> {
         _Line('Potato', '5 kg', 350),
       ],
     ),
-    _Entry(date: _daysAgo(18), members: ['Rakib Hasan'], lines: const [
+    _Entry(date: DateTime(2026, 8, 1), members: ['Rakib Hasan'], lines: const [
       _Line('Rice', '10 kg', 560),
       _Line('Chicken', '1 kg', 280),
       _Line('Oil', '1 L', 170),
@@ -260,14 +215,28 @@ class _BazarScreenState extends State<BazarScreen> {
     ]),
   ];
 
-  /// Starts on the month of the newest entry (normally the current month).
-  late DateTime _viewMonth = () {
-    final latest = _entries
-        .map((e) => e.date)
-        .reduce((a, b) => a.isAfter(b) ? a : b);
-    return DateTime(latest.year, latest.month);
-  }();
+  /// Weekly bazar duty (Saturday first). Sample data until it is stored.
+  final Map<String, List<String>> _routine = {
+    'Saturday': ['Rakib Hasan', 'Sourov Ahmed'],
+    'Sunday': ['Akif Hossain'],
+    'Monday': ['Saiful Alam', 'Mushfiq Ullah'],
+    'Tuesday': ['Maruf Hossain'],
+    'Wednesday': ['Solikath Islam', 'Sourov Ahmed'],
+    'Thursday': ['Rakib Hasan'],
+    'Friday': ['Akif Hossain'],
+  };
 
+  static const _weekdayNames = [
+    'Monday', 'Tuesday', 'Wednesday', 'Thursday',
+    'Friday', 'Saturday', 'Sunday',
+  ];
+
+  String get _todayName => _weekdayNames[DateTime.now().weekday - 1];
+
+  late DateTime _viewMonth = DateTime(
+    _entries.first.date.year,
+    _entries.first.date.month,
+  );
   final Set<int> _expanded = {};
 
   @override
@@ -291,9 +260,6 @@ class _BazarScreenState extends State<BazarScreen> {
   // ── derived data ──
 
   int get _left => _list.where((i) => !i.bought).length;
-
-  /// Members on bazar duty today, taken from the weekly routine.
-  List<String> get _dutyToday => _routine[_routineIndex(DateTime.now())];
 
   List<DateTime> get _months {
     final set = <DateTime>{
@@ -355,25 +321,22 @@ class _BazarScreenState extends State<BazarScreen> {
     });
   }
 
-  /// Replaces everything above the first route (Dashboard) so the
-  /// navigation stack never grows when switching tabs.
-  void _go(Widget screen) {
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => screen),
-          (route) => route.isFirst,
-    );
-  }
-
   void _onNav(int index) {
     switch (index) {
       case 0:
-        Navigator.of(context).popUntil((route) => route.isFirst);
+        Navigator.of(context).pop();
       case 1:
-        _go(const DailyScreen());
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const DailyScreen()),
+        );
       case 2:
-        _go(const RequestsScreen());
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const RequestsScreen()),
+        );
       case 3:
-        _go(const ChatsScreen());
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const ChatsScreen()),
+        );
       default:
         break; // already here
     }
@@ -381,36 +344,18 @@ class _BazarScreenState extends State<BazarScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // Pushed routes do not inherit the Dashboard's Theme, so apply it here.
-    return Theme(
-      data: buildMessLifeTheme(),
-      child: AnnotatedRegion<SystemUiOverlayStyle>(
-        value: const SystemUiOverlayStyle(
-          statusBarColor: Colors.transparent,
-          statusBarIconBrightness: Brightness.light, // Android
-          statusBarBrightness: Brightness.dark, // iOS
-        ),
-        child: Scaffold(
-          backgroundColor: MessLifeColors.background,
-          body: Column(
-            children: [
-              _Header(
-                tab: _tab,
-                showManager: _isManager,
-                onTab: (i) => setState(() => _tab = i),
-              ),
-              Expanded(
-                child: _tab == 0
-                    ? _bazarTab()
-                    : _RoutineTab(
-                  routine: _routine,
-                  todayIndex: _routineIndex(DateTime.now()),
-                ),
-              ),
-              DashboardBottomNavigation(selectedIndex: 4, onSelected: _onNav),
-            ],
+    return Scaffold(
+      backgroundColor: MessLifeColors.background,
+      body: Column(
+        children: [
+          _Header(tab: _tab, onTab: (i) => setState(() => _tab = i)),
+          Expanded(
+            child: _tab == 0
+                ? _bazarTab()
+                : _RoutineTab(routine: _routine, today: _todayName),
           ),
-        ),
+          DashboardBottomNavigation(selectedIndex: 4, onSelected: _onNav),
+        ],
       ),
     );
   }
@@ -430,14 +375,12 @@ class _BazarScreenState extends State<BazarScreen> {
         _ShoppingListCard(
           items: _list,
           left: _left,
-          dutyNames: _dutyToday,
+          duty: _routine[_todayName] ?? const [],
           onToggle: _toggle,
           onAdd: _addListItem,
         ),
-        if (_isManager) ...[
-          const SizedBox(height: 14),
-          _BigAddButton(onTap: _addEntry),
-        ],
+        const SizedBox(height: 14),
+        _BigAddButton(onTap: _addEntry),
         const SizedBox(height: 18),
 
         // ── member summary ──
@@ -510,14 +453,9 @@ class _BazarScreenState extends State<BazarScreen> {
 // ───────── Header ─────────
 
 class _Header extends StatelessWidget {
-  const _Header({
-    required this.tab,
-    required this.onTab,
-    required this.showManager,
-  });
+  const _Header({required this.tab, required this.onTab});
   final int tab;
   final ValueChanged<int> onTab;
-  final bool showManager;
 
   @override
   Widget build(BuildContext context) {
@@ -590,28 +528,27 @@ class _Header extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (showManager)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF5C542).withValues(alpha: 0.2),
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: const Color(0xFFF5C542).withValues(alpha: 0.6),
-                        ),
-                      ),
-                      child: const Text(
-                        'Manager',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFFF5C542),
-                        ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF5C542).withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: const Color(0xFFF5C542).withValues(alpha: 0.6),
                       ),
                     ),
+                    child: const Text(
+                      'Manager',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFF5C542),
+                      ),
+                    ),
+                  ),
                 ],
               ),
               const SizedBox(height: 14),
@@ -687,23 +624,26 @@ class _SegTab extends StatelessWidget {
   }
 }
 
-// ───────── Routine tab ─────────
-
 class _RoutineTab extends StatelessWidget {
-  const _RoutineTab({required this.routine, required this.todayIndex});
+  const _RoutineTab({required this.routine, required this.today});
 
-  final List<List<String>> routine;
-  final int todayIndex;
+  final Map<String, List<String>> routine;
+  final String today;
+
+  static const _days = [
+    'Saturday', 'Sunday', 'Monday', 'Tuesday',
+    'Wednesday', 'Thursday', 'Friday',
+  ];
 
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 16, 14, 20),
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
       children: [
         Container(
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(22),
+            borderRadius: BorderRadius.circular(20),
             border: Border.all(color: MessLifeColors.border),
             boxShadow: const [
               BoxShadow(
@@ -718,99 +658,66 @@ class _RoutineTab extends StatelessWidget {
             children: [
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
                 decoration: const BoxDecoration(
                   gradient: MessLifeColors.headerGradient,
                 ),
+                padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
                 child: const Text(
                   'সাপ্তাহিক বাজার রুটিন',
                   style: TextStyle(
-                    fontSize: 13.5,
+                    fontSize: 14.5,
                     fontWeight: FontWeight.w800,
-                    color: Color(0xFFDCE9EA),
+                    color: Colors.white,
                   ),
                 ),
               ),
-              for (var i = 0; i < _weekdays.length; i++)
-                _RoutineRow(
-                  day: _weekdays[i],
-                  names: routine[i],
-                  tinted: i.isOdd,
-                  isToday: i == todayIndex,
+              for (var i = 0; i < _days.length; i++)
+                Container(
+                  width: double.infinity,
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: _days[i] == today
+                        ? MessLifeColors.mintTint
+                        : Colors.white,
+                    border: i == 0
+                        ? null
+                        : const Border(
+                      top: BorderSide(color: MessLifeColors.paleGreen),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 96,
+                        child: Text(
+                          _days[i],
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: _days[i] == today
+                                ? FontWeight.w800
+                                : FontWeight.w500,
+                            color: MessLifeColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final n in routine[_days[i]] ?? const <String>[])
+                              _NameChip(name: n),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
             ],
           ),
         ),
       ],
-    );
-  }
-}
-
-class _RoutineRow extends StatelessWidget {
-  const _RoutineRow({
-    required this.day,
-    required this.names,
-    required this.tinted,
-    required this.isToday,
-  });
-
-  final String day;
-  final List<String> names;
-  final bool tinted;
-  final bool isToday;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: tinted ? const Color(0xFFF4FAF7) : Colors.white,
-        border: const Border(
-          top: BorderSide(color: MessLifeColors.paleGreen),
-        ),
-      ),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 96,
-            child: Row(
-              children: [
-                Flexible(
-                  child: Text(
-                    day,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: isToday ? FontWeight.w800 : FontWeight.w500,
-                      color: MessLifeColors.textPrimary,
-                    ),
-                  ),
-                ),
-                if (isToday) ...[
-                  const SizedBox(width: 4),
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: const BoxDecoration(
-                      color: MessLifeColors.brandGreen,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          Expanded(
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [for (final n in names) _NameChip(name: n)],
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
@@ -823,16 +730,16 @@ class _NameChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = _pastelFor(name);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
         color: p.$1,
-        borderRadius: BorderRadius.circular(99),
+        borderRadius: BorderRadius.circular(20),
       ),
       child: Text(
         _first(name),
         style: TextStyle(
-          fontSize: 12.5,
-          fontWeight: FontWeight.w700,
+          fontSize: 13,
+          fontWeight: FontWeight.w800,
           color: p.$2,
         ),
       ),
@@ -846,14 +753,14 @@ class _ShoppingListCard extends StatelessWidget {
   const _ShoppingListCard({
     required this.items,
     required this.left,
-    required this.dutyNames,
+    required this.duty,
     required this.onToggle,
     required this.onAdd,
   });
 
   final List<_ShopItem> items;
   final int left;
-  final List<String> dutyNames;
+  final List<String> duty; // today's bazar duty members (full names)
   final ValueChanged<_ShopItem> onToggle;
   final VoidCallback onAdd;
 
@@ -947,7 +854,7 @@ class _ShoppingListCard extends StatelessWidget {
             ),
           ),
 
-          // duty row (from the weekly routine)
+          // duty row
           Container(
             width: double.infinity,
             color: MessLifeColors.paleGreen,
@@ -957,47 +864,54 @@ class _ShoppingListCard extends StatelessWidget {
                 const Icon(Icons.shopping_basket_outlined,
                     size: 17, color: MessLifeColors.primary),
                 const SizedBox(width: 8),
-                const Text(
-                  'Bazar duty today',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: MessLifeColors.textSecondary,
+                const Expanded(
+                  child: Text(
+                    'Bazar duty today',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: MessLifeColors.textSecondary,
+                    ),
                   ),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Wrap(
-                    alignment: WrapAlignment.end,
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final n in dutyNames)
-                        Container(
-                          padding: const EdgeInsets.fromLTRB(4, 4, 12, 4),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(color: MessLifeColors.border),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _CircleAvatar(name: n, size: 24),
-                              const SizedBox(width: 6),
-                              Text(
-                                _first(n),
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w800,
-                                  color: MessLifeColors.textPrimary,
+                if (duty.isEmpty)
+                  const Text(
+                    '—',
+                    style: TextStyle(color: MessLifeColors.textSecondary),
+                  )
+                else
+                  Flexible(
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final n in duty)
+                          Container(
+                            padding: const EdgeInsets.fromLTRB(4, 4, 12, 4),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(color: MessLifeColors.border),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _CircleAvatar(name: n, size: 24),
+                                const SizedBox(width: 6),
+                                Text(
+                                  _first(n),
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    color: MessLifeColors.textPrimary,
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
               ],
             ),
           ),
@@ -1096,7 +1010,8 @@ class _ItemRow extends StatelessWidget {
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
                         color: MessLifeColors.textPrimary,
-                        decoration: done ? TextDecoration.lineThrough : null,
+                        decoration:
+                        done ? TextDecoration.lineThrough : null,
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -1254,7 +1169,9 @@ class _MonthPager extends StatelessWidget {
         child: Icon(
           i,
           size: 18,
-          color: on ? MessLifeColors.textSecondary : MessLifeColors.border,
+          color: on
+              ? MessLifeColors.textSecondary
+              : MessLifeColors.border,
         ),
       ),
     );
@@ -1368,8 +1285,7 @@ class _SummaryCard extends StatelessWidget {
     for (final e in mine) {
       if (last == null || e.date.isAfter(last)) last = e.date;
     }
-    // Shared entries are split between members so rows add up to the total.
-    final total = mine.fold<int>(0, (s, e) => s + e.share);
+    final total = mine.fold<int>(0, (s, e) => s + e.total);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -1824,67 +1740,63 @@ class _SheetFrame extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    // Bottom sheets live in their own route, so re-apply the app theme.
-    return Theme(
-      data: buildMessLifeTheme(),
-      child: Padding(
-        padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
-        child: Container(
-          constraints: BoxConstraints(maxHeight: media.size.height * 0.92),
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-          ),
-          child: SafeArea(
-            top: false,
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: MessLifeColors.border,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
+    return Padding(
+      padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
+      child: Container(
+        constraints: BoxConstraints(maxHeight: media.size.height * 0.92),
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: MessLifeColors.border,
+                      borderRadius: BorderRadius.circular(4),
                     ),
                   ),
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          title,
-                          style: const TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.w800,
-                            color: MessLifeColors.textPrimary,
-                          ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w800,
+                          color: MessLifeColors.textPrimary,
                         ),
                       ),
-                      Material(
-                        color: MessLifeColors.paleGreen,
+                    ),
+                    Material(
+                      color: MessLifeColors.paleGreen,
+                      borderRadius: BorderRadius.circular(12),
+                      child: InkWell(
                         borderRadius: BorderRadius.circular(12),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: () => Navigator.of(context).pop(),
-                          child: const SizedBox(
-                            width: 38,
-                            height: 38,
-                            child: Icon(Icons.close_rounded,
-                                size: 20, color: MessLifeColors.primary),
-                          ),
+                        onTap: () => Navigator.of(context).pop(),
+                        child: const SizedBox(
+                          width: 38,
+                          height: 38,
+                          child: Icon(Icons.close_rounded,
+                              size: 20, color: MessLifeColors.primary),
                         ),
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  child,
-                ],
-              ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                child,
+              ],
             ),
           ),
         ),
@@ -1994,10 +1906,9 @@ class _AddEntrySheet extends StatefulWidget {
 }
 
 class _AddEntrySheetState extends State<_AddEntrySheet> {
-  DateTime _date = _dateOnly(DateTime.now());
+  DateTime _date = DateTime.now();
   final Set<String> _picked = {};
   bool _memberOpen = false;
-  String? _error;
   final List<_ItemFields> _rows = [_ItemFields()];
 
   @override
@@ -2008,10 +1919,16 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
     super.dispose();
   }
 
-  int get _total => _rows.fold(0, (s, r) => s + _parsePrice(r.price.text));
+  int get _total => _rows.fold(
+    0,
+        (s, r) => s + (int.tryParse(r.price.text.trim()) ?? 0),
+  );
 
-  bool get _hasItem => _rows.any(
-          (r) => r.name.text.trim().isNotEmpty && _parsePrice(r.price.text) > 0);
+  bool get _valid =>
+      _picked.isNotEmpty &&
+          _rows.any((r) =>
+          r.name.text.trim().isNotEmpty &&
+              (int.tryParse(r.price.text.trim()) ?? 0) > 0);
 
   Future<void> _pickDate() async {
     final now = DateTime.now();
@@ -2021,7 +1938,7 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
       firstDate: DateTime(2024),
       lastDate: DateTime(now.year, now.month, now.day),
     );
-    if (d != null) setState(() => _date = _dateOnly(d));
+    if (d != null) setState(() => _date = d);
   }
 
   void _addRow() => setState(() => _rows.add(_ItemFields()));
@@ -2030,29 +1947,15 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
     setState(() => _rows.removeAt(i).dispose());
   }
 
-  void _toggleMember(String m) {
-    setState(() {
-      _picked.contains(m) ? _picked.remove(m) : _picked.add(m);
-      _error = null;
-    });
-  }
-
   void _save() {
-    if (_picked.isEmpty) {
-      setState(() => _error = 'কমপক্ষে একজন সদস্য বেছে নাও');
-      return;
-    }
-    if (!_hasItem) {
-      setState(() => _error = 'কমপক্ষে একটি পণ্যের নাম ও দাম দাও');
-      return;
-    }
     final lines = [
       for (final r in _rows)
-        if (r.name.text.trim().isNotEmpty && _parsePrice(r.price.text) > 0)
+        if (r.name.text.trim().isNotEmpty &&
+            (int.tryParse(r.price.text.trim()) ?? 0) > 0)
           _Line(
             r.name.text.trim(),
             r.qty.text.trim(),
-            _parsePrice(r.price.text),
+            int.parse(r.price.text.trim()),
           ),
     ];
     final members = _allMembers.where(_picked.contains).toList();
@@ -2061,44 +1964,13 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
     );
   }
 
-  /// Selected member shown under the field: avatar, first name and a ×.
-  Widget _memberChip(String m) {
-    final p = _pastelFor(m);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(6, 5, 10, 5),
-      decoration: BoxDecoration(
-        color: p.$1,
-        borderRadius: BorderRadius.circular(99),
-        border: Border.all(color: p.$2.withValues(alpha: 0.35)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _SquareAvatar(name: m, size: 22),
-          const SizedBox(width: 7),
-          Text(
-            _first(m),
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w800,
-              color: p.$2,
-            ),
-          ),
-          const SizedBox(width: 6),
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => _toggleMember(m),
-            child: Icon(Icons.close_rounded, size: 15, color: p.$2),
-          ),
-        ],
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final isToday = _sameDay(_date, DateTime.now());
-    final pickedList = _allMembers.where(_picked.contains).toList();
+    final pickedText = _allMembers
+        .where(_picked.contains)
+        .map(_first)
+        .join(', ');
 
     return _SheetFrame(
       title: 'বাজার এন্ট্রি',
@@ -2156,7 +2028,6 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
           ),
           const SizedBox(height: 14),
 
-          // ── members: dropdown field + selected chips ──
           const _Label('সদস্য'),
           GestureDetector(
             onTap: () => setState(() => _memberOpen = !_memberOpen),
@@ -2167,7 +2038,7 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                 color: const Color(0xFFF7FBFA),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: _memberOpen
+                  color: _memberOpen || _picked.isNotEmpty
                       ? MessLifeColors.primary
                       : MessLifeColors.border,
                   width: _memberOpen ? 1.6 : 1.2,
@@ -2180,15 +2051,17 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      pickedList.isEmpty
-                          ? 'সদস্য বেছে নাও...'
-                          : 'আরো সদস্য যোগ করো...',
+                      pickedText.isEmpty ? 'সদস্য বেছে নাও...' : pickedText,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 14.5,
-                        fontWeight: FontWeight.w400,
-                        color: MessLifeColors.textSecondary,
+                        fontWeight: pickedText.isEmpty
+                            ? FontWeight.w400
+                            : FontWeight.w700,
+                        color: pickedText.isEmpty
+                            ? MessLifeColors.textSecondary
+                            : MessLifeColors.textPrimary,
                       ),
                     ),
                   ),
@@ -2228,7 +2101,10 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                       const Divider(
                           height: 1, color: MessLifeColors.paleGreen),
                     InkWell(
-                      onTap: () => _toggleMember(_allMembers[i]),
+                      onTap: () => setState(() {
+                        final m = _allMembers[i];
+                        _picked.contains(m) ? _picked.remove(m) : _picked.add(m);
+                      }),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 14,
@@ -2258,18 +2134,8 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                 ],
               ),
             ),
-          if (pickedList.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [for (final m in pickedList) _memberChip(m)],
-              ),
-            ),
           const SizedBox(height: 16),
 
-          // ── items ──
           const _Label('পণ্য তালিকা'),
           Row(
             children: const [
@@ -2291,7 +2157,7 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                     flex: 5,
                     child: TextField(
                       controller: _rows[i].name,
-                      onChanged: (_) => setState(() => _error = null),
+                      onChanged: (_) => setState(() {}),
                       textInputAction: TextInputAction.next,
                       decoration:
                       _fieldDecoration('পণ্য ${i + 1}', compact: true),
@@ -2311,9 +2177,8 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                     flex: 3,
                     child: TextField(
                       controller: _rows[i].price,
-                      onChanged: (_) => setState(() => _error = null),
-                      keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (_) => setState(() {}),
+                      keyboardType: TextInputType.number,
                       decoration: _fieldDecoration('0', compact: true),
                     ),
                   ),
@@ -2387,54 +2252,25 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                 ],
               ),
             ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10, left: 2),
-              child: Text(
-                _error!,
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: MessLifeColors.error,
+          SizedBox(
+            width: double.infinity,
+            height: 54,
+            child: ElevatedButton.icon(
+              onPressed: _valid ? _save : null,
+              icon: const Icon(Icons.check_rounded),
+              label: const Text('এন্ট্রি সেভ করো'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: MessLifeColors.primary,
+                foregroundColor: Colors.white,
+                disabledBackgroundColor: const Color(0xFFB9DCCF),
+                disabledForegroundColor: const Color(0xFF3F7F68),
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
                 ),
-              ),
-            ),
-          // Dark gradient save button.
-          Material(
-            color: Colors.transparent,
-            child: Ink(
-              decoration: BoxDecoration(
-                gradient: MessLifeColors.headerGradient,
-                borderRadius: BorderRadius.circular(16),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x330A2B35),
-                    blurRadius: 14,
-                    offset: Offset(0, 6),
-                  ),
-                ],
-              ),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(16),
-                onTap: _save,
-                child: const SizedBox(
-                  width: double.infinity,
-                  height: 54,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.check_rounded, color: Colors.white, size: 20),
-                      SizedBox(width: 8),
-                      Text(
-                        'এন্ট্রি সেভ করো',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ],
-                  ),
+                textStyle: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 15,
                 ),
               ),
             ),
