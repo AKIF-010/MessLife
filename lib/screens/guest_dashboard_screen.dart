@@ -1,12 +1,11 @@
 // File: lib/screens/guest_dashboard_screen.dart
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 
 import '../core/app_colors.dart';
 import '../core/language_controller.dart';
 import '../services/auth_flow.dart';
 import '../widgets/common_widgets.dart';
-import 'home_screen.dart';
+import 'create_mess_screen.dart';
 import 'login_screen.dart';
 import 'placeholder_screens.dart';
 
@@ -14,16 +13,16 @@ import 'placeholder_screens.dart';
 class GuestDashboardScreen extends StatelessWidget {
   const GuestDashboardScreen({super.key});
 
+  /// Runs Login -> Verify email -> Registration when needed. Once the user is
+  /// fully set up, the flow returns here and [builder]'s screen is opened.
   Future<void> _gated(
       BuildContext context, {
         required String reasonKey,
-        required String titleKey,
+        required WidgetBuilder builder,
       }) async {
     final ok = await AuthFlow.ensureReady(context, reasonKey: reasonKey);
     if (ok && context.mounted) {
-      Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => ComingSoonScreen(titleKey: titleKey)),
-      );
+      Navigator.of(context).push(MaterialPageRoute(builder: builder));
     }
   }
 
@@ -109,7 +108,7 @@ class GuestDashboardScreen extends StatelessWidget {
                           onTap: () => _gated(
                             context,
                             reasonKey: 'reasonCreate',
-                            titleKey: 'createMess',
+                            builder: (_) => const CreateMessScreen(),
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -121,7 +120,8 @@ class GuestDashboardScreen extends StatelessWidget {
                           onTap: () => _gated(
                             context,
                             reasonKey: 'reasonJoin',
-                            titleKey: 'joinCode',
+                            builder: (_) =>
+                            const ComingSoonScreen(titleKey: 'joinCode'),
                           ),
                         ),
                         const SizedBox(height: 22),
@@ -158,63 +158,6 @@ class GuestDashboardScreen extends StatelessWidget {
                             ],
                           ),
                         ),
-                        if (kDebugMode) ...[
-                          const SizedBox(height: 14),
-                          Row(
-                            children: [
-                              const Expanded(
-                                child: Divider(color: AppColors.mintBorder),
-                              ),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                ),
-                                child: Text(
-                                  context.tr('developer'),
-                                  style: const TextStyle(
-                                    fontSize: 10,
-                                    letterSpacing: 1.2,
-                                    color: AppColors.muted,
-                                  ),
-                                ),
-                              ),
-                              const Expanded(
-                                child: Divider(color: AppColors.mintBorder),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          DashedBorderBox(
-                            fill: AppColors.fieldFill,
-                            onTap: () => Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => const HomeScreen(),
-                              ),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const Icon(
-                                    Icons.shield_outlined,
-                                    size: 16,
-                                    color: AppColors.primary,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    context.tr('skipDashboard'),
-                                    style: const TextStyle(
-                                      color: AppColors.primary,
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 13,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
                       ],
                     ),
                   ),

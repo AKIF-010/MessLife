@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 
 import 'daily_screen.dart';
+import 'bazar_screen.dart';
 import 'chats_screen.dart';
 import 'dashboard_screen.dart';
 
@@ -162,6 +163,10 @@ class _RequestsScreenState extends State<RequestsScreen> {
       case 3:
         Navigator.of(context).pushReplacement(
           MaterialPageRoute(builder: (_) => const ChatsScreen()),
+        );
+      case 4:
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const BazarScreen()),
         );
       default:
         ScaffoldMessenger.of(context).showSnackBar(

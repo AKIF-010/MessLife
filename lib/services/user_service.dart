@@ -2,6 +2,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
+import '../core/firestore_paths.dart';
 import '../core/validators.dart';
 
 /// Version of the Terms/Privacy text the user agreed to (plan section 4.6).
@@ -44,10 +45,8 @@ class UserService {
 
   final FirebaseFirestore _db = FirebaseFirestore.instance;
 
-  DocumentReference<Map<String, dynamic>> _user(String uid) =>
-      _db.collection('users').doc(uid);
-  DocumentReference<Map<String, dynamic>> _public(String uid) =>
-      _db.collection('public_profiles').doc(uid);
+  DocRef _user(String uid) => _db.user(uid);
+  DocRef _public(String uid) => _db.collection(Col.publicProfiles).doc(uid);
 
   /// ISO8601 UTC with Z (plan section 3 rule).
   static String nowIso() => DateTime.now().toUtc().toIso8601String();
@@ -79,6 +78,8 @@ class UserService {
       'last_name': lastName,
       'name_lower': '${name.first} ${name.last}'.trim().toLowerCase(),
       'photo_url': null,
+      'photo_public_id': null,
+      'avatar_color': null,
       'email': user.email,
       'phone': phone,
       'gender': gender,
@@ -99,6 +100,7 @@ class UserService {
       'last_active_at': now,
       'pending_request_id': null,
       'account_status': 'active',
+      'deleted_at': null,
       'app_locale': locale,
       'onboarding_complete': false,
       'ui_preferences': {
@@ -119,6 +121,12 @@ class UserService {
     });
     await batch.commit();
     return data;
+  }
+
+  /// Saves one switch of users/{uid}.notification_prefs
+  /// (meal_reminder, bazar_reminder, notice_board, payment_due, ...).
+  Future<void> setNotificationPref(String uid, String key, bool value) {
+    return _user(uid).update({'notification_prefs.$key': value});
   }
 
   /// Final registration step: saves everything and marks onboarding complete.
