@@ -47,6 +47,8 @@ class AppStrings {
       'signOut': 'Sign Out',
       'comingSoon': 'Coming soon',
       'comingSoonBody': 'This screen will be built in the next step.',
+      'menuChat': 'Chat',
+      'menuSettings': 'Settings',
 
       // ---- guest dashboard ----
       'dashTitle': 'Manage your mess, effortlessly.',
@@ -220,6 +222,8 @@ class AppStrings {
       'signOut': 'সাইন আউট',
       'comingSoon': 'শীঘ্রই আসছে',
       'comingSoonBody': 'এই স্ক্রিন পরের ধাপে তৈরি হবে।',
+      'menuChat': 'চ্যাট',
+      'menuSettings': 'সেটিংস',
 
       // ---- guest dashboard ----
       'dashTitle': 'আপনার মেস পরিচালনা করুন, সহজেই।',

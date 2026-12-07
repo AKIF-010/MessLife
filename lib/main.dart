@@ -1,7 +1,7 @@
-// File: lib/main.dart
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'package:messlife/core/app_colors.dart';
 import 'package:messlife/core/language_controller.dart';
@@ -16,6 +16,16 @@ import 'package:messlife/splash/messlife_splash.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Enforce white icons (time, battery, wifi, network) on transparent status bar globally
+  SystemChrome.setSystemUIOverlayStyle(
+    const SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: Brightness.light, // White icons for Android
+      statusBarBrightness: Brightness.dark,       // White icons for iOS
+    ),
+  );
+
   runApp(const MessLifeApp());
 }
 
@@ -45,8 +55,6 @@ class _MessLifeAppState extends State<MessLifeApp> {
   @override
   void initState() {
     super.initState();
-    // Start a little after the first frames so the heavy startup work does not
-    // jank the beginning of the splash animation.
     _ready = Future<void>.delayed(
       const Duration(milliseconds: 800),
     ).then((_) => _bootstrap());
@@ -61,17 +69,14 @@ class _MessLifeAppState extends State<MessLifeApp> {
       );
       _progress.value = 0.4;
 
-      // "Remember me" off -> sign out at app start (mobile).
       await AuthService.instance.applyRememberPolicy();
 
-      // Restore the saved login session (first auth state event).
       _user = await FirebaseAuth.instance
           .authStateChanges()
           .first
           .timeout(const Duration(seconds: 6));
       _progress.value = 0.7;
 
-      // Signed in: find out whether verification / registration is pending.
       final u = _user;
       if (u != null) {
         try {
@@ -83,16 +88,10 @@ class _MessLifeAppState extends State<MessLifeApp> {
       }
       _progress.value = 0.9;
     } catch (e) {
-      // Never hang on the splash; the splash still finishes.
       debugPrint('Bootstrap failed: $e');
     }
   }
 
-  /// First screen after the splash.
-  /// Not signed in            -> Guest Dashboard (no login needed)
-  /// Signed in, not verified  -> Verify Email
-  /// Signed in, no profile    -> Registration
-  /// Signed in and complete   -> Home
   Widget _firstScreen() {
     if (_user == null) return const GuestDashboardScreen();
     if (_stepFailed) return const HomeScreen();
