@@ -73,6 +73,10 @@ class UserService {
     final name = splitFullName(fullName ?? user.displayName ?? '');
     final lastName = name.last.isEmpty ? null : name.last;
 
+    final initialGender = (gender != null && (gender == 'male' || gender == 'female'))
+        ? gender
+        : 'male';
+
     final data = <String, dynamic>{
       'first_name': name.first,
       'last_name': lastName,
@@ -82,8 +86,8 @@ class UserService {
       'avatar_color': null,
       'email': user.email,
       'phone': phone,
-      'gender': gender,
-      'gender_updated_at': gender == null ? null : now,
+      'gender': initialGender,
+      'gender_updated_at': now,
       'auth_provider': provider,
       'current_mess_id': null,
       'joined_messes': <Map<String, dynamic>>[],
