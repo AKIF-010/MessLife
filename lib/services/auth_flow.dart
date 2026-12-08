@@ -64,9 +64,13 @@ class AuthFlow {
       try {
         final step = await resolveStep(user, locale: locale);
         if (step == AuthStep.ready) return true;
-      } catch (_) {
+      } catch (e) {
+        debugPrint('AuthFlow.ensureReady error: $e');
         if (context.mounted) {
-          showAppSnack(context, context.tr('errNetwork'));
+          final msg = (e is FirebaseException && e.code == 'permission-denied')
+              ? 'Permission denied by Firestore rules'
+              : context.tr('errNetwork');
+          showAppSnack(context, msg);
         }
         return false;
       }
@@ -99,8 +103,14 @@ class AuthFlow {
     final AuthStep step;
     try {
       step = await resolveStep(user, locale: locale);
-    } catch (_) {
-      if (ctx.mounted) showAppSnack(ctx, ctx.tr('errNetwork'));
+    } catch (e) {
+      debugPrint('AuthFlow.advance error: $e');
+      if (ctx.mounted) {
+        final msg = (e is FirebaseException && e.code == 'permission-denied')
+            ? 'Permission denied by Firestore rules'
+            : ctx.tr('errNetwork');
+        showAppSnack(ctx, msg);
+      }
       return;
     }
 
