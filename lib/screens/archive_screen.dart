@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'dashboard_screen.dart';
+import '../services/live_mess.dart';
 import 'monthly_report_screen.dart';
 
 class MonthlyReport {
@@ -26,41 +27,63 @@ class MonthlyReport {
 }
 
 /// "Past Reports" – opened from "View complete monthly report" on the dashboard.
-class ArchiveScreen extends StatelessWidget {
+///
+/// Only months that really belong to THIS mess are listed: from the month the
+/// mess was created up to last month, and only once they were closed. A mess
+/// created this month therefore has no past reports yet.
+class ArchiveScreen extends StatefulWidget {
   const ArchiveScreen({super.key});
 
-  static const _reports = [
-    MonthlyReport(
-      month: 'July 2026',
-      mealRate: '52.47',
-      meals: '187.5',
-      bazar: '৳9.8k',
-      deposit: '৳26.3k',
-      due: '৳6,089',
-      credit: 4,
-      overdue: 3,
-    ),
-    MonthlyReport(
-      month: 'June 2026',
-      mealRate: '49.34',
-      meals: '181',
-      bazar: '৳8.9k',
-      deposit: '৳32.4k',
-      due: '৳56',
-      credit: 6,
-      overdue: 1,
-    ),
-    MonthlyReport(
-      month: 'May 2026',
-      mealRate: '47.95',
-      meals: '171',
-      bazar: '৳8.2k',
-      deposit: '৳30.5k',
-      due: '৳384',
-      credit: 6,
-      overdue: 1,
-    ),
-  ];
+  @override
+  State<ArchiveScreen> createState() => _ArchiveScreenState();
+}
+
+class _ArchiveScreenState extends State<ArchiveScreen> {
+  Future<List<LiveClosedMonth>>? _closed;
+  String? _loadedFor; // messId + current month the list was loaded for
+
+  @override
+  void initState() {
+    super.initState();
+    LiveMess.instance.addListener(_onLive);
+    LiveMess.instance.start();
+  }
+
+  @override
+  void dispose() {
+    LiveMess.instance.removeListener(_onLive);
+    super.dispose();
+  }
+
+  void _onLive() {
+    if (mounted) setState(() {});
+  }
+
+  static String _fmtMoney(int n) {
+    if (n >= 100000) return '৳${(n / 1000).toStringAsFixed(0)}k';
+    if (n >= 10000) return '৳${(n / 1000).toStringAsFixed(1)}k';
+    final s = n.toString();
+    final b = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) b.write(',');
+      b.write(s[i]);
+    }
+    return '৳$b';
+  }
+
+  static String _fmtMeals(double v) =>
+      v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(1);
+
+  MonthlyReport _toReport(LiveClosedMonth m) => MonthlyReport(
+    month: liveMonthLabel(m.month),
+    mealRate: m.mealRate.toStringAsFixed(2),
+    meals: _fmtMeals(m.meals),
+    bazar: _fmtMoney(m.bazar),
+    deposit: _fmtMoney(m.deposit),
+    due: '৳${m.dueTotal}',
+    credit: m.creditCount,
+    overdue: m.overdueCount,
+  );
 
   void _openMonth(BuildContext context, MonthlyReport report) {
     final detail = reportDetailFor(report.month);
@@ -77,6 +100,16 @@ class ArchiveScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final live = LiveMess.instance.state;
+    // (Re)load the closed months when the mess or the calendar month changes.
+    if (live != null) {
+      final token = '${live.messId}|${live.monthKey}';
+      if (_loadedFor != token) {
+        _loadedFor = token;
+        _closed = LiveMess.instance.loadClosedMonths();
+      }
+    }
+
     return Theme(
       data: buildMessLifeTheme(),
       child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -87,58 +120,126 @@ class ArchiveScreen extends StatelessWidget {
         ),
         child: Scaffold(
           backgroundColor: MessLifeColors.background,
-          body: Column(
-            children: [
-              _ArchiveHeader(monthCount: _reports.length),
-              Expanded(
-                child: ScrollConfiguration(
-                  behavior: ScrollConfiguration.of(context)
-                      .copyWith(overscroll: false),
-                  child: ListView(
-                    physics: const ClampingScrollPhysics(),
-                    padding: const EdgeInsets.fromLTRB(12, 14, 12, 22),
-                    children: [
-                      _LiveReportCard(
-                        onOpen: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => MonthlyReportScreen(
-                              report: sampleNovember2026,
+          body: FutureBuilder<List<LiveClosedMonth>>(
+            future: _closed,
+            builder: (context, snap) {
+              final reports = [
+                for (final m in snap.data ?? const <LiveClosedMonth>[])
+                  _toReport(m),
+              ];
+              final loadingList =
+                  live != null && snap.connectionState != ConnectionState.done;
+              return Column(
+                children: [
+                  _ArchiveHeader(monthCount: reports.length),
+                  Expanded(
+                    child: ScrollConfiguration(
+                      behavior: ScrollConfiguration.of(context)
+                          .copyWith(overscroll: false),
+                      child: ListView(
+                        physics: const ClampingScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(12, 14, 12, 22),
+                        children: [
+                          if (live != null)
+                            _LiveReportCard(
+                              title: liveMonthLabel(live.monthStart),
+                              // Home already shows the live figures.
+                              onOpen: () => Navigator.of(context).pop(),
+                            ),
+                          const SizedBox(height: 16),
+                          const Padding(
+                            padding: EdgeInsets.fromLTRB(4, 0, 4, 8),
+                            child: Text(
+                              'মাসওয়ারি রিপোর্ট',
+                              style: TextStyle(
+                                color: MessLifeColors.textSecondary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
                             ),
                           ),
-                        ),
+                          if (loadingList)
+                            const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 30),
+                              child: Center(
+                                child: CircularProgressIndicator(
+                                  color: MessLifeColors.primary,
+                                ),
+                              ),
+                            )
+                          else if (reports.isEmpty)
+                            _EmptyArchive(
+                              started: live == null
+                                  ? null
+                                  : liveMonthLabel(live.firstMonth),
+                            ),
+                          for (final report in reports) ...[
+                            MonthlyReportCard(
+                              report: report,
+                              onTap: () => _openMonth(context, report),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                        ],
                       ),
-                      const SizedBox(height: 16),
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(4, 0, 4, 8),
-                        child: Text(
-                          'মাসওয়ারি রিপোর্ট',
-                          style: TextStyle(
-                            color: MessLifeColors.textSecondary,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                      for (final report in _reports) ...[
-                        MonthlyReportCard(
-                          report: report,
-                          onTap: () => _openMonth(context, report),
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                    ],
+                    ),
                   ),
-                ),
-              ),
-              DashboardBottomNavigation(
-                selectedIndex: 0,
-                onSelected: (index) {
-                  if (index == 0) Navigator.of(context).pop();
-                },
-              ),
-            ],
+                  DashboardBottomNavigation(
+                    selectedIndex: 0,
+                    onSelected: (index) {
+                      if (index == 0) Navigator.of(context).pop();
+                    },
+                  ),
+                ],
+              );
+            },
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _EmptyArchive extends StatelessWidget {
+  const _EmptyArchive({required this.started});
+
+  final String? started;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: MessLifeColors.border),
+      ),
+      child: Column(
+        children: [
+          const Icon(Icons.inventory_2_outlined,
+              size: 32, color: MessLifeColors.primary),
+          const SizedBox(height: 10),
+          const Text(
+            'No past reports yet',
+            style: TextStyle(
+              color: MessLifeColors.textPrimary,
+              fontSize: 15,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            started == null
+                ? 'Reports appear here after a month is closed.'
+                : 'Your mess started in $started. The first report appears '
+                'here after that month is closed.',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: MessLifeColors.textSecondary,
+              fontSize: 12.5,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -240,8 +341,9 @@ class _ArchiveHeader extends StatelessWidget {
 
 /// Link back to the current month's live report (the dashboard).
 class _LiveReportCard extends StatelessWidget {
-  const _LiveReportCard({required this.onOpen});
+  const _LiveReportCard({required this.title, required this.onOpen});
 
+  final String title;
   final VoidCallback onOpen;
 
   @override
@@ -273,13 +375,13 @@ class _LiveReportCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 10),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'November 2026',
-                        style: TextStyle(
+                        title,
+                        style: const TextStyle(
                           color: MessLifeColors.textPrimary,
                           fontSize: 14,
                           fontWeight: FontWeight.w800,
@@ -306,7 +408,7 @@ class _LiveReportCard extends StatelessWidget {
               height: 40,
               child: Center(
                 child: Text(
-                  'Open live report ›',
+                  'See live figures on Home ›',
                   style: TextStyle(
                     color: MessLifeColors.primary,
                     fontSize: 12.5,
@@ -440,8 +542,6 @@ class MonthlyReportCard extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
             child: Row(
               children: [
-                const _InitialChips(),
-                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     '${report.credit} credit · ${report.overdue} overdue',
@@ -547,66 +647,6 @@ class _MetricDivider extends StatelessWidget {
       width: 1,
       height: 46,
       child: ColoredBox(color: MessLifeColors.border),
-    );
-  }
-}
-
-/// Overlapping initials of the first members (A R S S S).
-class _InitialChips extends StatelessWidget {
-  const _InitialChips();
-
-  static const _letters = ['A', 'R', 'S', 'S', 'S'];
-  static const _background = [
-    Color(0xFFE4EFEA),
-    Color(0xFFD7EEF6),
-    Color(0xFFECDFF6),
-    Color(0xFFFFE4D6),
-    Color(0xFFDDEFE2),
-  ];
-  static const _foreground = [
-    Color(0xFF2E4A44),
-    Color(0xFF16708C),
-    Color(0xFF7B3FA8),
-    Color(0xFFD9622B),
-    Color(0xFF1E8E5A),
-  ];
-
-  static const double _size = 24;
-  static const double _step = 17;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: _size + _step * (_letters.length - 1),
-      height: _size,
-      child: Stack(
-        children: [
-          for (var i = 0; i < _letters.length; i++)
-            Positioned(
-              left: i * _step,
-              child: Container(
-                width: _size,
-                height: _size,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: _background[i],
-                  borderRadius: BorderRadius.circular(7),
-                  border: Border.all(
-                    color: _foreground[i].withValues(alpha: 0.35),
-                  ),
-                ),
-                child: Text(
-                  _letters[i],
-                  style: TextStyle(
-                    color: _foreground[i],
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
     );
   }
 }

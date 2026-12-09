@@ -1,6 +1,7 @@
 // File: lib/screens/requests_screen.dart
 import 'package:flutter/material.dart';
 
+import '../services/live_mess.dart';
 import 'daily_screen.dart';
 import 'bazar_screen.dart';
 import 'chats_screen.dart';
@@ -55,74 +56,66 @@ class RequestsScreen extends StatefulWidget {
 class _RequestsScreenState extends State<RequestsScreen> {
   int _tab = 0; // 0 = pending, 1 = history
 
-  // Sample data until requests are stored in Firestore.
-  final List<_Request> _items = [
-    _Request(
-      id: 'j1',
-      kind: _Kind.join,
-      name: 'Fahim Rahman',
-      detail: 'Student',
-      phone: '01799–112233',
-      ago: '2 hours ago',
-    ),
-    _Request(
-      id: 'j2',
-      kind: _Kind.join,
-      name: 'Nabil Hasan',
-      detail: 'Job Holder',
-      phone: '01677–445566',
-      ago: '5 hours ago',
-    ),
-    _Request(
-      id: 'm1',
-      kind: _Kind.meal,
-      name: 'Rakib Hasan',
-      detail: 'Lunch & Dinner · Aug 8–10',
-      ago: '1 hour ago',
-      mealOn: false,
-    ),
-    _Request(
-      id: 'm2',
-      kind: _Kind.meal,
-      name: 'Sourov Ahmed',
-      detail: 'Breakfast · Aug 9',
-      ago: '3 hours ago',
-      mealOn: true,
-    ),
-    _Request(
-      id: 'h1',
-      kind: _Kind.join,
-      name: 'Faruk Islam',
-      detail: 'Student',
-      status: _Status.approved,
-      when: 'Jul 21',
-    ),
-    _Request(
-      id: 'h2',
-      kind: _Kind.join,
-      name: 'Tanvir Alam',
-      detail: 'Student',
-      status: _Status.rejected,
-      when: 'Jul 16',
-    ),
-    _Request(
-      id: 'h5',
-      kind: _Kind.meal,
-      name: 'Saiful Alam',
-      detail: 'All meals · Aug 12',
-      mealOn: false,
-      status: _Status.approved,
-      when: 'Aug 1',
-    ),
-    _Request(
-      id: 'h6',
-      kind: _Kind.meal,
-      name: 'Mushfiq Ullah',
-      detail: 'Dinner · Aug 3',
-      mealOn: false,
-      status: _Status.rejected,
-      when: 'Jul 30',
-    ),
+  @override
+  void initState() {
+    super.initState();
+    LiveMess.instance.addListener(_onLive);
+    LiveMess.instance.start();
+  }
+
+  @override
+  void dispose() {
+    LiveMess.instance.removeListener(_onLive);
+    super.dispose();
+  }
+
+  void _onLive() {
+    if (mounted) setState(() {});
+  }
+
+  static const _mon = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  static String _ago(DateTime? t) {
+    if (t == null) return '';
+    final d = DateTime.now().difference(t);
+    if (d.inMinutes < 1) return 'Just now';
+    if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+    if (d.inHours < 24) {
+      return '${d.inHours} hour${d.inHours == 1 ? '' : 's'} ago';
+    }
+    return '${d.inDays} day${d.inDays == 1 ? '' : 's'} ago';
+  }
+
+  static String _when(DateTime? t) {
+    if (t == null) return '';
+    final n = DateTime.now();
+    if (t.year == n.year && t.month == n.month && t.day == n.day) {
+      return 'Today';
+    }
+    return '${_mon[t.month - 1]} ${t.day}';
+  }
+
+  /// Live requests from Firestore (the admin / managers see them).
+  List<_Request> get _items => [
+    for (final r in LiveMess.instance.requests)
+      _Request(
+        id: r.id,
+        kind: r.isJoin ? _Kind.join : _Kind.meal,
+        name: r.name,
+        detail: r.detail,
+        phone: r.phone,
+        mealOn: r.mealOn,
+        ago: _ago(r.when),
+        when: _when(r.when),
+        status: switch (r.status) {
+          'pending' => _Status.pending,
+          'rejected' => _Status.rejected,
+          _ => _Status.approved,
+        },
+      ),
   ];
 
   List<_Request> get _pending =>
@@ -130,24 +123,32 @@ class _RequestsScreenState extends State<RequestsScreen> {
   List<_Request> get _history =>
       _items.where((r) => r.status != _Status.pending).toList();
 
-  void _decide(_Request r, {required bool approve}) {
-    setState(() {
-      r.status = approve ? _Status.approved : _Status.rejected;
-      r.when = 'Just now';
-      // Newest decision first in History.
-      _items
-        ..remove(r)
-        ..insert(0, r);
-    });
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(
-            approve ? '${r.name}: request approved' : '${r.name}: request rejected',
+  Future<void> _decide(_Request r, {required bool approve}) async {
+    LiveRequest? live;
+    for (final x in LiveMess.instance.requests) {
+      if (x.id == r.id) live = x;
+    }
+    if (live == null) return;
+    try {
+      await LiveMess.instance.decideRequest(live, approve: approve);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              approve
+                  ? '${r.name}: request approved'
+                  : '${r.name}: request rejected',
+            ),
           ),
-        ),
-      );
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text("Couldn't save: $e")));
+    }
   }
 
   void _onNav(int index) {
@@ -177,6 +178,7 @@ class _RequestsScreenState extends State<RequestsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final live = LiveMess.instance.state;
     final pending = _pending;
     return Scaffold(
       backgroundColor: MessLifeColors.background,
@@ -188,7 +190,18 @@ class _RequestsScreenState extends State<RequestsScreen> {
             onTab: (i) => setState(() => _tab = i),
           ),
           Expanded(
-            child: _tab == 0
+            child: live != null && !live.iAmManager
+                ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(28),
+                child: Text(
+                  'Join and meal requests are handled by the mess admin.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: MessLifeColors.textSecondary),
+                ),
+              ),
+            )
+                : _tab == 0
                 ? _PendingTab(items: pending, onDecide: _decide)
                 : _HistoryTab(items: _history),
           ),

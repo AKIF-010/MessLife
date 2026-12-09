@@ -6,8 +6,11 @@ import '../core/language_controller.dart';
 import '../services/auth_flow.dart';
 import '../widgets/common_widgets.dart';
 import 'create_mess_screen.dart';
+import 'find_mess/find_mess_screen.dart'; // the real map screen
 import 'login_screen.dart';
-import 'placeholder_screens.dart';
+// Keep using the placeholders (ComingSoonScreen etc.), but NOT the old
+// FindMessScreen placeholder: the real one above replaces it.
+import 'placeholder_screens.dart' hide FindMessScreen;
 
 /// First screen for everyone who is not signed in. No login needed here.
 class GuestDashboardScreen extends StatelessWidget {

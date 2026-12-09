@@ -8,7 +8,7 @@ import '../services/user_service.dart';
 import 'account_screen.dart';
 import 'admin_panel_screen.dart';
 import 'dashboard_screen.dart';
-import 'guest_dashboard_screen.dart';
+import 'login_screen.dart';
 import 'members_screen.dart';
 import 'monthly_summary_screen.dart';
 import 'rooms_seats_screen.dart';
@@ -162,7 +162,7 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
     final nav = Navigator.of(context);
     await AuthService.instance.signOut();
     nav.pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const GuestDashboardScreen()),
+      MaterialPageRoute(builder: (_) => const LoginScreen()),
           (_) => false,
     );
   }

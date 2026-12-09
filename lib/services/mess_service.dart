@@ -56,6 +56,17 @@ class MessDraft {
   };
 }
 
+/// An admin can run only ONE mess. Thrown by [MessService.createMess] when the
+/// user is already the admin of an active mess.
+class AlreadyAdminException implements Exception {
+  AlreadyAdminException(this.messId, this.messName);
+  final String messId;
+  final String messName;
+  @override
+  String toString() =>
+      'You already manage "$messName". An admin can only have one mess.';
+}
+
 class MessCreated {
   const MessCreated({required this.id, required this.code, required this.name});
   final String id;
@@ -111,6 +122,39 @@ class MessService {
       .replaceAll(RegExp(r'[^a-z0-9\u0980-\u09FF]+'), '_')
       .replaceAll(RegExp(r'^_+|_+$'), '');
 
+  /// users/{uid}.joined_messes entries where the user was the admin.
+  static List<Map> _adminEntries(Map<String, dynamic>? userData) {
+    final joined = userData?['joined_messes'];
+    if (joined is! List) return const [];
+    return [
+      for (final e in joined)
+        if (e is Map && e['role'] == 'admin' && e['mess_id'] != null) e,
+    ];
+  }
+
+  /// The mess still exists, is not closed, and this user is still its admin
+  /// (a stale joined_messes entry, or a transferred admin role, does not count).
+  static bool _isLiveAdminOf(Map<String, dynamic>? mess, String uid) {
+    if (mess == null) return false;
+    final status = (mess['status'] as String?) ?? 'active';
+    if (status == 'closed' || status == 'deleted') return false;
+    return mess['admin_id'] == uid;
+  }
+
+  /// The mess this user is already the admin of, or null. Use it to stop the
+  /// "Create a mess" wizard before the user fills it in.
+  Future<({String id, String name})?> adminMessOf(String uid) async {
+    final userData = (await _db.user(uid).get()).data();
+    for (final e in _adminEntries(userData)) {
+      final id = '${e['mess_id']}';
+      final m = (await _db.mess(id).get()).data();
+      if (_isLiveAdminOf(m, uid)) {
+        return (id: id, name: '${m?['mess_name'] ?? ''}');
+      }
+    }
+    return null;
+  }
+
   /// Creates everything in ONE transaction: it fully succeeds or not at all.
   Future<MessCreated> createMess(
       User user,
@@ -147,6 +191,16 @@ class MessService {
       final codeRef = _db.messCode(code);
 
       final created = await _db.runTransaction<bool>((tx) async {
+        // One mess per admin. All reads happen before the first write.
+        final existingUser = (await tx.get(userRef)).data();
+        for (final e in _adminEntries(existingUser)) {
+          final id = '${e['mess_id']}';
+          final m = (await tx.get(_db.mess(id))).data();
+          if (_isLiveAdminOf(m, user.uid)) {
+            throw AlreadyAdminException(id, '${m?['mess_name'] ?? ''}');
+          }
+        }
+
         if ((await tx.get(codeRef)).exists) return false; // try another code
 
         tx.set(codeRef, {
