@@ -31,7 +31,24 @@ class CreateMessForm extends ChangeNotifier {
   final addressCtrl = TextEditingController();
   String type = 'boys';
 
-  // ── Step 2: capacity, costs, meals ──
+  // ── Step 2: map pin + area / address ──
+  double? lat;
+  double? lng;
+  String? pinAddress;
+  String? pinArea;
+  bool pinLocked = false;
+  String? _privacyOverride;
+  String _autoArea = '';
+  String _autoAddress = '';
+
+  /// True only after the user confirmed ("fixed") the pin on the map.
+  bool get hasPin => lat != null && lng != null && pinLocked;
+
+  /// Plan 21: boys -> exact, girls/family/co-living -> area_only (admin can change).
+  String get locationPrivacy =>
+      _privacyOverride ?? (type == 'boys' ? 'exact' : 'area_only');
+
+  // ── Step 3: capacity, costs, meals ──
   int rooms = 3;
   int seats = 8;
   final rentCtrl = TextEditingController(text: '3000');
@@ -42,7 +59,7 @@ class CreateMessForm extends ChangeNotifier {
     'dinner': true,
   };
 
-  // ── Step 3: routine and rules ──
+  // ── Step 4: routine and rules ──
   int rentDay = 5;
   String cutoff = '22:00';
   final ruleCtrl = TextEditingController();
@@ -58,6 +75,44 @@ class CreateMessForm extends ChangeNotifier {
 
   void setType(String v) {
     type = v;
+    notifyListeners();
+  }
+
+  void setPin({
+    required double latitude,
+    required double longitude,
+    String? address,
+    String? area,
+  }) {
+    lat = latitude;
+    lng = longitude;
+    pinAddress = address;
+    pinArea = area;
+    pinLocked = true;
+    // Fill Area / Full address from the map. A value the user typed themselves
+    // is kept; one that was auto-filled earlier follows the new pin.
+    final a = area ?? '';
+    final ad = (address ?? '').length > 160 ? address!.substring(0, 160) : (address ?? '');
+    final areaText = areaCtrl.text.trim();
+    final addrText = addressCtrl.text.trim();
+    if (a.isNotEmpty && (areaText.isEmpty || areaText == _autoArea)) {
+      areaCtrl.text = a;
+      _autoArea = a;
+    }
+    if (ad.isNotEmpty && (addrText.isEmpty || addrText == _autoAddress)) {
+      addressCtrl.text = ad;
+      _autoAddress = ad;
+    }
+    notifyListeners();
+  }
+
+  void unlockPin() {
+    pinLocked = false;
+    notifyListeners();
+  }
+
+  void setLocationPrivacy(String v) {
+    _privacyOverride = v;
     notifyListeners();
   }
 
@@ -136,12 +191,14 @@ class CreateMessForm extends ChangeNotifier {
   String? get rentError => rent > 0 ? null : 'Enter the seat rent';
   String? get utilError =>
       utilCtrl.text.trim().isEmpty ? 'Enter 0 if none' : null;
+  String? get pinError => hasPin ? null : 'Move the map and confirm the pin';
   String? get mealError =>
       meals.values.any((v) => v) ? null : 'Choose at least one meal';
 
   bool stepValid(int step) => switch (step) {
     0 => nameError == null,
-    1 => rentError == null && utilError == null && mealError == null,
+    1 => pinError == null,
+    2 => rentError == null && utilError == null && mealError == null,
     _ => true,
   };
 

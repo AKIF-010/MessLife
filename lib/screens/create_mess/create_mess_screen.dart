@@ -2,6 +2,7 @@
 import 'package:firebase_core/firebase_core.dart' show FirebaseException;
 import 'package:flutter/material.dart';
 
+import '../../core/geohash.dart';
 import '../../core/messlife_colors.dart';
 import '../../services/auth_service.dart';
 import '../../services/mess_service.dart';
@@ -10,14 +11,15 @@ import '../home_screen.dart';
 import 'create_mess_form.dart';
 import 'steps/capacity_step.dart';
 import 'steps/identity_step.dart';
+import 'steps/location_step.dart';
 import 'steps/routine_step.dart';
 import 'widgets/create_mess_bottom_bar.dart';
 import 'widgets/create_mess_header.dart';
 import 'widgets/mess_created_view.dart';
 
-/// "Create a mess" wizard (plan section 5 / 21): 3 steps, one transaction at
+/// "Create a mess" wizard (plan section 5 / 21): 4 steps, one transaction at
 /// the end ([MessService.createMess]).
-///   identity_step  ->  capacity_step  ->  routine_step
+///   identity_step  ->  location_step  ->  capacity_step  ->  routine_step
 /// All typed values live in [CreateMessForm]; this screen only handles the
 /// step, the validation display and the final submit.
 ///
@@ -33,7 +35,7 @@ class CreateMessScreen extends StatefulWidget {
 
 class _CreateMessScreenState extends State<CreateMessScreen> {
   final _form = CreateMessForm();
-  int _step = 0; // 0..2
+  int _step = 0; // 0..3
   bool _showErrors = false;
   bool _creating = false;
   MessCreated? _created;
@@ -64,7 +66,7 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
       setState(() => _showErrors = true);
       return;
     }
-    if (_step < 2) {
+    if (_step < 3) {
       setState(() {
         _step++;
         _showErrors = false;
@@ -171,6 +173,10 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
           type: _form.type,
           area: _form.areaCtrl.text.trim(),
           address: _form.addressCtrl.text.trim(),
+          latitude: _form.lat!,
+          longitude: _form.lng!,
+          geohash: encodeGeohash(_form.lat!, _form.lng!),
+          locationPrivacy: _form.locationPrivacy,
           rooms: _form.rooms,
           seats: _form.seats,
           seatRent: _form.rent,
@@ -207,10 +213,11 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
             ? 'No connection. Check your internet and try again.'
             : 'Could not create the mess (${e.code}).',
       );
-    } catch (e) {
+    } catch (e, st) {
+      debugPrint('createMess failed: $e\n$st');
       if (!mounted) return;
       setState(() => _creating = false);
-      _snack('Could not create the mess. Please try again.');
+      _snack('Could not create the mess: $e');
     }
   }
 
@@ -249,7 +256,11 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
           children: [
             CreateMessHeader(step: _step, onBack: _back),
             Expanded(
-              child: SingleChildScrollView(
+              // The map step handles its own layout: a map inside a scroll view
+              // cannot be panned or zoomed (the scroll view steals the drag).
+              child: _step == 1
+                  ? LocationStep(form: _form, showErrors: _showErrors)
+                  : SingleChildScrollView(
                 keyboardDismissBehavior:
                 ScrollViewKeyboardDismissBehavior.onDrag,
                 padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
@@ -258,7 +269,7 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
                     constraints: const BoxConstraints(maxWidth: 520),
                     child: switch (_step) {
                       0 => IdentityStep(form: _form, showErrors: _showErrors),
-                      1 => CapacityStep(form: _form, showErrors: _showErrors),
+                      2 => CapacityStep(form: _form, showErrors: _showErrors),
                       _ => RoutineStep(form: _form, showErrors: _showErrors),
                     },
                   ),
@@ -268,8 +279,8 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
             CreateMessBottomBar(
               showBack: _step > 0,
               loading: _creating,
-              label: _step == 2 ? 'Create mess' : 'Continue',
-              icon: _step == 2
+              label: _step == 3 ? 'Create mess' : 'Continue',
+              icon: _step == 3
                   ? Icons.apartment_rounded
                   : Icons.arrow_forward_rounded,
               onBack: _back,
