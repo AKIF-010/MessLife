@@ -5,7 +5,8 @@ import 'package:flutter/services.dart';
 
 import '../models/mess_info.dart';
 import '../services/auth_service.dart';
-import '../services/dashboard_service.dart';
+import '../services/chat_live.dart';
+import '../services/live_mess.dart';
 import '../services/user_service.dart';
 import 'bazar_screen.dart';
 import 'chats_screen.dart';
@@ -98,8 +99,9 @@ const _monthsFull = [
 ];
 
 /// 12345 -> "৳12,345" (sign is ignored, use [_signed] for +/−).
-String _taka(int n) {
-  final s = n.abs().toString();
+/// 12345 -> "৳12,345" (sign is ignored, use [_signed] for +/−).
+String _taka(num n) {
+  final s = n.abs().round().toString();
   final b = StringBuffer();
   for (var i = 0; i < s.length; i++) {
     if (i > 0 && (s.length - i) % 3 == 0) b.write(',');
@@ -109,9 +111,10 @@ String _taka(int n) {
 }
 
 /// +৳1,930 / −৳1,271 / ৳0
-String _signed(int n) {
-  if (n == 0) return _taka(0);
-  return n < 0 ? '−${_taka(n)}' : '+${_taka(n)}';
+String _signed(num n) {
+  final r = n.round();
+  if (r == 0) return _taka(0);
+  return r < 0 ? '−${_taka(r)}' : '+${_taka(r)}';
 }
 
 String _meals(double v) => v % 1 == 0
@@ -1353,21 +1356,38 @@ class DashboardBottomNavigation extends StatelessWidget {
   final int selectedIndex;
   final ValueChanged<int> onSelected;
 
-  // TODO: badge counts are placeholders until Daily / Requests are live.
-  static const _items = [
-    _NavItem(Icons.home_outlined, Icons.home_rounded, 'Home'),
-    _NavItem(Icons.restaurant_menu, Icons.restaurant_menu, 'Daily', badge: 5),
-    _NavItem(Icons.inbox_outlined, Icons.inbox_rounded, 'Request', badge: 4),
-    _NavItem(Icons.chat_bubble_outline, Icons.chat_bubble_rounded, 'Chat'),
-    _NavItem(
-      Icons.shopping_basket_outlined,
-      Icons.shopping_basket_rounded,
-      'Bazar',
-    ),
-  ];
+  /// Badges are real: pending join / meal requests (admin & managers) and
+  /// unread chat messages.
+  static List<_NavItem> _itemsNow() {
+    final pending =
+        LiveMess.instance.requests.where((r) => r.status == 'pending').length;
+    final unread =
+    ChatLive.instance.rooms.values.fold<int>(0, (a, r) => a + r.unread);
+    return [
+      const _NavItem(Icons.home_outlined, Icons.home_rounded, 'Home'),
+      const _NavItem(Icons.restaurant_menu, Icons.restaurant_menu, 'Daily'),
+      _NavItem(Icons.inbox_outlined, Icons.inbox_rounded, 'Request',
+          badge: pending),
+      _NavItem(Icons.chat_bubble_outline, Icons.chat_bubble_rounded, 'Chat',
+          badge: unread),
+      const _NavItem(
+        Icons.shopping_basket_outlined,
+        Icons.shopping_basket_rounded,
+        'Bazar',
+      ),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([LiveMess.instance, ChatLive.instance]),
+      builder: (context, _) => _bar(context),
+    );
+  }
+
+  Widget _bar(BuildContext context) {
+    final items = _itemsNow();
     return SafeArea(
       top: false,
       child: Container(
@@ -1385,9 +1405,9 @@ class DashboardBottomNavigation extends StatelessWidget {
           ],
         ),
         child: Row(
-          children: List.generate(_items.length, (index) {
+          children: List.generate(items.length, (index) {
             final active = index == selectedIndex;
-            final item = _items[index];
+            final item = items[index];
             final color = active
                 ? MessLifeColors.primary
                 : MessLifeColors.textSecondary;
@@ -1482,8 +1502,8 @@ class DashboardBottomNavigation extends StatelessWidget {
 class DashboardScreen extends StatefulWidget {
   /// [mess] is the user's mess as already known by the caller (for example
   /// HomeScreen). It is only used for the header name / member count while the
-  /// real figures load; every number on the screen comes from
-  /// [DashboardService].
+  /// real figures load; every number on the screen comes from the live
+  /// [LiveMess] service.
   const DashboardScreen({this.mess, super.key});
 
   final MessInfo? mess;
@@ -1501,20 +1521,27 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   MessInfo? get _m => widget.mess;
 
-  /// Everything below comes from DashboardService (null = not loaded / no mess).
-  DashboardData? _data;
-  bool _loading = true;
-  Object? _error;
+  /// Everything below is LIVE: LiveMess listens to Firestore and calls
+  /// [_onLive] on every change (new member, new payment, new bazar entry...).
+  LiveMessState? get _data => LiveMess.instance.state;
+  bool get _loading => LiveMess.instance.loading;
+  Object? get _error => LiveMess.instance.error;
 
   @override
   void initState() {
     super.initState();
+    LiveMess.instance.addListener(_onLive);
+    LiveMess.instance.start();
     _loadProfile();
-    _load();
+  }
+
+  void _onLive() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    LiveMess.instance.removeListener(_onLive);
     _scroll.dispose();
     super.dispose();
   }
@@ -1531,50 +1558,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
     try {
       final data = await UserService.instance.getUser(user.uid);
       final first = (data?['first_name'] as String?)?.trim() ?? '';
-      if (first.isNotEmpty) name = first;
+      if (first.isNotEmpty) name = _firstWord(first);
     } catch (_) {
       // Offline or rules issue: keep the Google/Auth display name fallback.
     }
     if (mounted) setState(() => _firstName = name);
   }
 
-  /// Loads this month's mess figures. Pull down to refresh; also runs again
-  /// when you come back from another screen (a bazar entry, a deposit...).
+  /// Pull-to-refresh / Retry. Data is already live, so this only re-attaches
+  /// the listeners when something went wrong.
   Future<void> _load() async {
-    final user = AuthService.instance.currentUser;
-    if (user == null) {
-      if (mounted) setState(() => _loading = false);
-      return;
+    if (LiveMess.instance.error != null || LiveMess.instance.state == null) {
+      LiveMess.instance.restart();
     }
-    if (mounted && _data == null) {
-      setState(() {
-        _loading = true;
-        _error = null;
-      });
-    }
-    try {
-      final d = await DashboardService.instance.load(user);
-      if (!mounted) return;
-      setState(() {
-        _data = d;
-        _loading = false;
-        _error = null;
-      });
-    } catch (e) {
-      debugPrint('Dashboard load failed: $e');
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = e;
-      });
-      if (_data != null) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            const SnackBar(content: Text("Couldn't refresh. Showing last data.")),
-          );
-      }
-    }
+    await Future<void>.delayed(const Duration(milliseconds: 400));
   }
 
   /// Opens a screen on top of the dashboard and refreshes when it closes.
@@ -1582,7 +1579,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => page))
         .then((_) {
-      if (mounted) _load();
+      if (mounted) setState(() {});
     });
   }
 
@@ -1595,7 +1592,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return '${days[n.weekday - 1]}, ${n.day} ${_monthsFull[n.month - 1]} ${n.year}';
   }
 
-  List<MemberStat> _memberStats(DashboardData d) => [
+  List<MemberStat> _memberStats(LiveMessState d) => [
     for (final m in d.members)
       MemberStat(
         _firstWord(m.name),
@@ -1652,9 +1649,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                 costCard: d == null
                                     ? null
                                     : MessCostCard(
-                                  bazar: d.bazarTotal,
-                                  meals: d.totalMeals,
-                                  mealRate: d.mealRate,
+                                  bazar: d.bazarTotal.toDouble(),
+                                  meals: d.totalMeals.toDouble(),
+                                  mealRate: d.mealRate.toDouble(),
                                   deposit: d.totalDeposit,
                                   net: d.net,
                                 ),
@@ -1786,7 +1783,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  List<Widget> _content(DashboardData d) {
+  List<Widget> _content(LiveMessState d) {
     final credit = d.members.where((m) => m.balance > 0).toList();
     final due = d.members.where((m) => m.balance < 0).toList();
     final creditSum = credit.fold<int>(0, (s, m) => s + m.balance);
@@ -1910,7 +1907,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildMyCostCard(DashboardData d, MemberFigures me) {
+  Widget _buildMyCostCard(LiveMessState d, LiveMember me) {
     final now = DateTime.now();
     final bal = me.balance;
     final balColor = bal < 0 ? MessLifeColors.danger : MessLifeColors.primary;
@@ -1989,13 +1986,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
           const SizedBox(height: 8),
           CostLine(
             title: 'Seat Rent',
-            subtitle: me.allocated ? 'fixed monthly rent' : notAllocated,
+            subtitle: me.allocated
+                ? (me.isPartialMonth
+                ? 'prorated · ${(me.activeFraction * 100).round()}% of month'
+                : 'fixed monthly rent')
+                : notAllocated,
             amount: _taka(me.rent),
           ),
           const Divider(height: 1),
           CostLine(
             title: 'Utility',
-            subtitle: me.allocated ? 'per head share' : notAllocated,
+            subtitle: me.allocated
+                ? (me.isPartialMonth ? 'prorated per head share' : 'per head share')
+                : notAllocated,
             amount: _taka(me.utility),
           ),
           const Divider(height: 1),

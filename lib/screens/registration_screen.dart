@@ -1,10 +1,5 @@
 // File: lib/screens/registration_screen.dart
-import 'dart:typed_data';
-
-import 'package:firebase_storage/firebase_storage.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 
 import '../core/app_colors.dart';
 import '../core/language_controller.dart';
@@ -13,13 +8,17 @@ import '../services/auth_flow.dart';
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
 import '../widgets/common_widgets.dart';
-import '../widgets/image_crop_screen.dart';
 import '../widgets/phone_field.dart';
 
 /// Post-login registration, 3 steps:
 ///   1) Personal info   2) Contact & identity   3) Occupation & emergency
 /// Shown after login/sign-up (and after email verification) until
 /// users/{uid}.onboarding_complete == true.
+///
+/// Plan 23.12: identity-document (NID / passport) upload is NOT part of v1, and
+/// the plan has no Firebase Storage (images go to Cloudinary), so this screen
+/// uploads nothing. Finishing step 3 only writes users/{uid} and
+/// public_profiles/{uid}.
 class RegistrationScreen extends StatefulWidget {
   const RegistrationScreen({super.key});
 
@@ -94,11 +93,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
   String? _occupation;
   String? _relation;
   bool _agree = false;
-
-  // Verification document (optional). Uploaded when registration is saved.
-  final _picker = ImagePicker();
-  Uint8List? _docBytes;
-  String _docName = 'id.jpg';
 
   bool _genderError = false;
   bool _occError = false;
@@ -225,6 +219,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
           _relation != null;
 
   Future<void> _submit() async {
+    if (_saving) return;
     final ok = _formKeys[2].currentState!.validate();
     setState(() {
       _occError = _occupation == null;
@@ -244,19 +239,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
       };
     }
 
-    setState(() => _saving = true);
-    String? docPath;
-    if (_docBytes != null) {
-      try {
-        docPath = await _uploadDoc(user.uid);
-      } catch (_) {
-        if (!mounted) return;
-        setState(() => _saving = false);
-        showAppSnack(context, 'Photo upload failed. Check your connection and try again.');
-        return;
-      }
-    }
-
     final data = RegistrationData(
       fullName: _nameCtrl.text.trim(),
       gender: _gender!,
@@ -269,17 +251,18 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
       occupationType: _occupation!,
       occupationLabel: _occupationLabels[_occupation]!,
       emergency: emergency,
-      verificationDocPath: docPath,
     );
 
-    if (!mounted) return;
     setState(() => _saving = true);
     try {
+      // Writes users/{uid} (onboarding_complete = true) and public_profiles/{uid}.
       await UserService.instance.completeRegistration(
         user,
         data,
         locale: LanguageScope.of(context).code,
       );
+      // Setup done: AuthFlow returns to the screen that asked for login
+      // (e.g. the guest "Create a mess" button, which then opens the wizard).
       await AuthFlow.advance();
     } catch (_) {
       if (!mounted) return;
@@ -287,234 +270,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
-  }
-
-  // ---------- Verification document ----------
-
-  Future<void> _chooseDocSource() async {
-    final source = await showModalBottomSheet<ImageSource>(
-      context: context,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 8),
-            if (!kIsWeb)
-              ListTile(
-                leading: const Icon(Icons.photo_camera_outlined),
-                title: const Text('Take a photo'),
-                onTap: () => Navigator.pop(ctx, ImageSource.camera),
-              ),
-            ListTile(
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Choose from gallery'),
-              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
-    );
-    if (source != null) await _pickDoc(source);
-  }
-
-  /// Opens the in-app crop / rotate screen. Returns the cropped JPEG bytes,
-  /// or null when the user cancels.
-  Future<Uint8List?> _cropDoc(Uint8List source) {
-    return showImageCropScreen(context, source, title: 'Adjust document');
-  }
-
-  Future<void> _applyDoc(Uint8List bytes, String name) async {
-    if (bytes.lengthInBytes > 5 * 1024 * 1024) {
-      if (mounted) showAppSnack(context, 'Image is too large (max 5 MB)');
-      return;
-    }
-    if (!mounted) return;
-    setState(() {
-      _docBytes = bytes;
-      _docName = name;
-    });
-  }
-
-  Future<void> _pickDoc(ImageSource source) async {
-    try {
-      final file = await _picker.pickImage(
-        source: source,
-        maxWidth: 2400,
-        imageQuality: 90,
-      );
-      if (file == null) return;
-      if (!mounted) return;
-
-      final pickedBytes = await file.readAsBytes();
-      if (!mounted) return;
-      final cropped = await _cropDoc(pickedBytes);
-      if (cropped == null) return; // user cancelled the crop screen
-      await _applyDoc(cropped, 'id.jpg');
-    } catch (_) {
-      if (mounted) {
-        showAppSnack(context, 'Could not open the photo. Check app permissions.');
-      }
-    }
-  }
-
-  /// Re-crop / reposition the image that is already selected.
-  Future<void> _adjustDoc() async {
-    final current = _docBytes;
-    if (current == null || _saving) return;
-    try {
-      final cropped = await _cropDoc(current);
-      if (cropped == null) return;
-      await _applyDoc(cropped, 'id.jpg');
-    } catch (_) {
-      if (mounted) showAppSnack(context, 'Could not adjust the photo.');
-    }
-  }
-
-  /// Uploads the picked image and returns its Storage path.
-  Future<String> _uploadDoc(String uid) async {
-    final isPng = _docName.toLowerCase().endsWith('.png');
-    final ext = isPng ? 'png' : 'jpg';
-    final ref = FirebaseStorage.instance.ref(
-      'verification_docs/$uid/id_${DateTime.now().millisecondsSinceEpoch}.$ext',
-    );
-    await ref.putData(
-      _docBytes!,
-      SettableMetadata(contentType: isPng ? 'image/png' : 'image/jpeg'),
-    );
-    return ref.fullPath;
-  }
-
-  Widget _docPicker() {
-    final bytes = _docBytes;
-    if (bytes == null) {
-      return DashedBorderBox(
-        color: AppColors.mintBorder,
-        fill: AppColors.fieldFill,
-        onTap: _chooseDocSource,
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: const BoxDecoration(
-                  color: AppColors.cardMint,
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  Icons.photo_camera_outlined,
-                  size: 18,
-                  color: AppColors.primary,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      context.tr('tapUpload'),
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.dark,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      context.tr('docTypes'),
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: AppColors.muted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Tap or double-tap the preview to crop / reposition again.
-        GestureDetector(
-          onTap: _adjustDoc,
-          onDoubleTap: _adjustDoc,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(14),
-            child: Stack(
-              children: [
-                Image.memory(
-                  bytes,
-                  height: 170,
-                  width: double.infinity,
-                  fit: BoxFit.cover,
-                ),
-                Positioned(
-                  right: 8,
-                  bottom: 8,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.crop, size: 14, color: Colors.white),
-                        SizedBox(width: 4),
-                        Text(
-                          'Tap to adjust',
-                          style: TextStyle(color: Colors.white, fontSize: 11),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            TextButton.icon(
-              onPressed: _saving ? null : _adjustDoc,
-              icon: const Icon(Icons.crop_rotate_rounded, size: 18),
-              label: const Text('Adjust'),
-            ),
-            TextButton.icon(
-              onPressed: _saving ? null : _chooseDocSource,
-              icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-              label: const Text('Change'),
-            ),
-            TextButton.icon(
-              onPressed: _saving
-                  ? null
-                  : () => setState(() {
-                _docBytes = null;
-              }),
-              icon: const Icon(Icons.delete_outline_rounded, size: 18),
-              label: const Text('Remove'),
-              style: TextButton.styleFrom(foregroundColor: AppColors.error),
-            ),
-          ],
-        ),
-      ],
-    );
   }
 
   // ---------- UI ----------
@@ -718,7 +473,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                   label:
                   '${context.tr(last ? 'completeSetup' : 'next')} →',
                   loading: _saving,
-                  onPressed: _onNext,
+                  onPressed: _saving ? null : _onNext,
                 ),
               ),
             ],
@@ -925,26 +680,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                   selected: _blood == b,
                   onTap: () => setState(() => _blood = _blood == b ? null : b),
                 ),
-            ],
-          ),
-        ),
-        SectionCard(
-          title: context.tr('verificationDoc'),
-          child: _docPicker(),
-        ),
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 4),
-          child: Row(
-            children: [
-              const Icon(Icons.lock_outline_rounded,
-                  size: 13, color: AppColors.muted),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  context.tr('docPrivate'),
-                  style: const TextStyle(fontSize: 11, color: AppColors.muted),
-                ),
-              ),
             ],
           ),
         ),

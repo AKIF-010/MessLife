@@ -5,25 +5,29 @@ import '../core/app_colors.dart';
 import '../core/language_controller.dart';
 import '../services/auth_flow.dart';
 import '../widgets/common_widgets.dart';
+import 'app_entry.dart';
 import 'create_mess_screen.dart';
-import 'login_screen.dart';
-import 'placeholder_screens.dart';
+import 'find_mess/find_mess_screen.dart'; // the real map screen
+// Keep using the placeholders (ComingSoonScreen etc.), but NOT the old
+// FindMessScreen placeholder: the real one above replaces it.
+import 'placeholder_screens.dart' hide FindMessScreen;
 
 /// First screen for everyone who is not signed in. No login needed here.
 class GuestDashboardScreen extends StatelessWidget {
   const GuestDashboardScreen({super.key});
 
-  /// Runs Login -> Verify email -> Registration when needed. Once the user is
-  /// fully set up, the flow returns here and [builder]'s screen is opened.
+  /// Runs Login -> Verify email -> Registration. When everything is done the
+  /// guest screen is replaced by the dashboard; [builder] (if any) is opened on
+  /// top of it, so "back" from that screen lands on the dashboard.
   Future<void> _gated(
       BuildContext context, {
         required String reasonKey,
-        required WidgetBuilder builder,
+        WidgetBuilder? builder,
       }) async {
+    // Keep the navigator: this screen is replaced once the flow completes.
+    final nav = Navigator.of(context);
     final ok = await AuthFlow.ensureReady(context, reasonKey: reasonKey);
-    if (ok && context.mounted) {
-      Navigator.of(context).push(MaterialPageRoute(builder: builder));
-    }
+    if (ok) AppEntry.goHome(nav, then: builder);
   }
 
   @override
@@ -34,40 +38,40 @@ class GuestDashboardScreen extends StatelessWidget {
         children: [
           GradientHeader(
             bottomRadius: 30,
-            bottomPadding: 26,
+            bottomPadding: 30,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [BrandTile(size: 50), LanguageToggle(onDark: true)],
+                  children: [BrandTile(size: 56), LanguageToggle(onDark: true)],
                 ),
-                const SizedBox(height: 18),
+                const SizedBox(height: 22),
                 const Text(
                   'MESSLIFE BD',
                   style: TextStyle(
-                    fontSize: 10,
-                    letterSpacing: 1.2,
-                    fontWeight: FontWeight.w700,
+                    fontSize: 10.5,
+                    letterSpacing: 1.3,
+                    fontWeight: FontWeight.w800,
                     color: AppColors.mintText,
                   ),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 8),
                 Text(
                   context.tr('dashTitle'),
                   style: const TextStyle(
-                    fontSize: 28,
+                    fontSize: 30,
                     fontWeight: FontWeight.w800,
                     color: Colors.white,
-                    height: 1.2,
+                    height: 1.15,
                   ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 12),
                 Text(
                   context.tr('dashSubtitle'),
                   style: const TextStyle(
-                    fontSize: 13,
+                    fontSize: 13.5,
                     color: AppColors.mintText,
                     height: 1.45,
                   ),
@@ -79,7 +83,7 @@ class GuestDashboardScreen extends StatelessWidget {
             child: SafeArea(
               top: false,
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 22, 20, 16),
+                padding: const EdgeInsets.fromLTRB(20, 24, 20, 16),
                 child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 440),
@@ -87,19 +91,19 @@ class GuestDashboardScreen extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         FieldLabel(context.tr('dashAsk')),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 14),
                         _ActionCard(
                           icon: Icons.search_rounded,
                           title: context.tr('findMess'),
                           subtitle: context.tr('findMessSub'),
                           color: AppColors.cardMint,
-                          onTap: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => const FindMessScreen(),
-                            ),
+                          onTap: () => _gated(
+                            context,
+                            reasonKey: 'reasonFind',
+                            builder: (_) => const FindMessScreen(),
                           ),
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 14),
                         _ActionCard(
                           icon: Icons.home_outlined,
                           title: context.tr('createMess'),
@@ -111,7 +115,7 @@ class GuestDashboardScreen extends StatelessWidget {
                             builder: (_) => const CreateMessScreen(),
                           ),
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 14),
                         _ActionCard(
                           icon: Icons.lock_outline_rounded,
                           title: context.tr('joinCode'),
@@ -124,7 +128,7 @@ class GuestDashboardScreen extends StatelessWidget {
                             const ComingSoonScreen(titleKey: 'joinCode'),
                           ),
                         ),
-                        const SizedBox(height: 22),
+                        const SizedBox(height: 26),
                         Center(
                           child: Wrap(
                             alignment: WrapAlignment.center,
@@ -134,14 +138,13 @@ class GuestDashboardScreen extends StatelessWidget {
                                 context.tr('haveAccount'),
                                 style: const TextStyle(
                                   color: AppColors.muted,
-                                  fontSize: 13,
+                                  fontSize: 13.5,
                                 ),
                               ),
                               GestureDetector(
-                                onTap: () => Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) => const LoginScreen(),
-                                  ),
+                                onTap: () => _gated(
+                                  context,
+                                  reasonKey: 'loginBanner',
                                 ),
                                 child: Padding(
                                   padding: const EdgeInsets.all(6),
@@ -150,7 +153,7 @@ class GuestDashboardScreen extends StatelessWidget {
                                     style: const TextStyle(
                                       color: AppColors.primary,
                                       fontWeight: FontWeight.w800,
-                                      fontSize: 13,
+                                      fontSize: 13.5,
                                     ),
                                   ),
                                 ),
@@ -188,56 +191,76 @@ class _ActionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: color,
-      borderRadius: BorderRadius.circular(18),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(18),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            children: [
-              Container(
-                width: 46,
-                height: 46,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Icon(icon, color: AppColors.primary, size: 22),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.primary,
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: [
+          BoxShadow(
+            color: AppColors.primary.withValues(alpha: 0.10),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Material(
+        color: color,
+        borderRadius: BorderRadius.circular(20),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
+            child: Row(
+              children: [
+                Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(15),
+                    boxShadow: [
+                      BoxShadow(
+                        color: AppColors.primary.withValues(alpha: 0.10),
+                        blurRadius: 8,
+                        offset: const Offset(0, 3),
                       ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppColors.muted,
-                        height: 1.3,
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
+                  child: Icon(icon, color: AppColors.primary, size: 24),
                 ),
-              ),
-              const Icon(
-                Icons.chevron_right_rounded,
-                color: AppColors.primary,
-                size: 22,
-              ),
-            ],
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppColors.muted,
+                          height: 1.35,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                const Icon(
+                  Icons.chevron_right_rounded,
+                  color: AppColors.primary,
+                  size: 24,
+                ),
+              ],
+            ),
           ),
         ),
       ),

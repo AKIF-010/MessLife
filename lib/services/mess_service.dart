@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../core/firestore_paths.dart';
 import '../core/money.dart';
@@ -56,6 +57,27 @@ class MessDraft {
   };
 }
 
+/// An admin can run only ONE mess. Thrown by [MessService.createMess] when the
+/// user is already the admin of an active mess.
+class AlreadyAdminException implements Exception {
+  AlreadyAdminException(this.messId, this.messName);
+  final String messId;
+  final String messName;
+  @override
+  String toString() =>
+      'You already manage "$messName". An admin can only have one mess.';
+}
+
+/// Plan 5.1: a user is in only one mess at a time. Thrown when
+/// users/{uid}.current_mess_id is already set (the rules refuse it too).
+class AlreadyInMessException implements Exception {
+  AlreadyInMessException(this.messId);
+  final String messId;
+  @override
+  String toString() =>
+      'You are already a member of a mess, so you cannot create another one.';
+}
+
 class MessCreated {
   const MessCreated({required this.id, required this.code, required this.name});
   final String id;
@@ -84,14 +106,21 @@ class MessSummary {
   final int utilityPerHead;
 }
 
-/// Writes follow plan v2.3 section 3.2:
+/// Writes follow plan v2.3 section 3.2 and firestore.rules:
+///
+///  ONE transaction (about 8 documents, well under the 20 access-call limit):
 ///   mess_codes/{code}            unique join code
 ///   messes/{id}                  private, members only
 ///   mess_public/{id}             search / map view
 ///   messes/{id}/members/{uid}    the admin
+///   messes/{id}/months/{key}     the first month ("MM_YYYY")
+///   conversations/{id}           default group chat (plan 9: created with the mess)
+///   users/{uid}                  current_mess_id + joined_messes
+///
+///  Then, in small batches (the mess already exists, so they can never leave a
+///  half-created mess behind):
 ///   messes/{id}/rooms/{roomId}   empty rooms and seats
 ///   messes/{id}/rules/{ruleId}   house rules
-///   messes/{id}/months/{key}     the first month ("MM_YYYY")
 class MessService {
   MessService._();
   static final MessService instance = MessService._();
@@ -102,6 +131,10 @@ class MessService {
   // No 0/O/1/I so codes are easy to read out loud.
   static const _alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
+  /// Each room / rule document costs one access call in the rules, and a batch
+  /// is limited to 20 — stay below that.
+  static const _batchSize = 15;
+
   String _newCode() =>
       List.generate(6, (_) => _alphabet[_rng.nextInt(_alphabet.length)]).join();
 
@@ -111,7 +144,49 @@ class MessService {
       .replaceAll(RegExp(r'[^a-z0-9\u0980-\u09FF]+'), '_')
       .replaceAll(RegExp(r'^_+|_+$'), '');
 
-  /// Creates everything in ONE transaction: it fully succeeds or not at all.
+  /// users/{uid}.joined_messes entries where the user was the admin.
+  static List<Map> _adminEntries(Map<String, dynamic>? userData) {
+    final joined = userData?['joined_messes'];
+    if (joined is! List) return const [];
+    return [
+      for (final e in joined)
+        if (e is Map && e['role'] == 'admin' && e['mess_id'] != null) e,
+    ];
+  }
+
+  /// The mess still exists, is not closed, and this user is still its admin
+  /// (a stale joined_messes entry, or a transferred admin role, does not count).
+  static bool _isLiveAdminOf(Map<String, dynamic>? mess, String uid) {
+    if (mess == null) return false;
+    final status = (mess['status'] as String?) ?? 'active';
+    if (status == 'closed' || status == 'deleted' || status == 'archived') {
+      return false;
+    }
+    return mess['admin_id'] == uid;
+  }
+
+  /// The mess this user is already the admin of, or null. Use it to stop the
+  /// "Create a mess" wizard before the user fills it in.
+  Future<({String id, String name})?> adminMessOf(String uid) async {
+    final userData = (await _db.user(uid).get()).data();
+    for (final e in _adminEntries(userData)) {
+      final id = '${e['mess_id']}';
+      final m = (await _db.mess(id).get()).data();
+      if (_isLiveAdminOf(m, uid)) {
+        return (id: id, name: '${m?['mess_name'] ?? ''}');
+      }
+    }
+    return null;
+  }
+
+  /// users/{uid}.current_mess_id, or null when the user is in no mess.
+  Future<String?> currentMessIdOf(String uid) async {
+    final data = (await _db.user(uid).get()).data();
+    final id = (data?['current_mess_id'] as String?) ?? '';
+    return id.isEmpty ? null : id;
+  }
+
+  /// Creates the mess in ONE transaction: it fully succeeds or not at all.
   Future<MessCreated> createMess(
       User user,
       MessDraft d, {
@@ -130,6 +205,8 @@ class MessService {
     final monthRef = _db.month(messRef.id, key);
     final publicRef = _db.messPublic(messRef.id);
     final userRef = _db.user(user.uid);
+    // Plan 9: every mess gets its default group chat (doc id = messId).
+    final convRef = _db.collection('conversations').doc(messRef.id);
 
     final slots = <String, Map<String, dynamic>>{
       for (final s in const ['breakfast', 'lunch', 'dinner'])
@@ -147,6 +224,22 @@ class MessService {
       final codeRef = _db.messCode(code);
 
       final created = await _db.runTransaction<bool>((tx) async {
+        // All reads happen before the first write.
+        final existingUser = (await tx.get(userRef)).data();
+
+        // Plan 5.1: one mess at a time (the rules require current_mess_id == null).
+        final currentId = (existingUser?['current_mess_id'] as String?) ?? '';
+        if (currentId.isNotEmpty) throw AlreadyInMessException(currentId);
+
+        // One mess per admin.
+        for (final e in _adminEntries(existingUser)) {
+          final id = '${e['mess_id']}';
+          final m = (await tx.get(_db.mess(id))).data();
+          if (_isLiveAdminOf(m, user.uid)) {
+            throw AlreadyAdminException(id, '${m?['mess_name'] ?? ''}');
+          }
+        }
+
         if ((await tx.get(codeRef)).exists) return false; // try another code
 
         tx.set(codeRef, {
@@ -284,47 +377,20 @@ class MessService {
         // The first month, so every screen can read months/{current_month_key}.
         tx.set(monthRef, newMonthData(key, now, carryOverApplied: true));
 
-        // Empty rooms with vacant seats, split as evenly as possible.
-        final baseSeats = d.seats ~/ d.rooms;
-        final extra = d.seats % d.rooms;
-        for (var r = 0; r < d.rooms; r++) {
-          final roomRef = messRef.collection(Col.rooms).doc();
-          final seatCount = baseSeats + (r < extra ? 1 : 0);
-          tx.set(roomRef, {
-            'name': '${r + 1}',
-            'floor': '',
-            'fixed_rent': null,
-            'seats': [
-              for (var s = 0; s < seatCount; s++)
-                {
-                  'id': '${roomRef.id}_${s + 1}',
-                  'label': '${r + 1}${String.fromCharCode(65 + s)}',
-                  'member_uid': null,
-                  'rent': d.seatRent.toDouble(),
-                  'vacant': true,
-                  'status': 'vacant',
-                  'sort_order': s.toDouble(),
-                  'facility_keys': <String>[],
-                },
-            ],
-            'facility_keys': <String>[],
-            'custom_facilities': <String>[],
-            'created_at': now,
-            'sort_order': r.toDouble(),
-            'active': true,
-          });
-        }
-
-        for (final text in d.rules) {
-          final ruleRef = messRef.collection(Col.rules).doc();
-          tx.set(ruleRef, {
-            'rule_id': ruleRef.id,
-            'text': text,
-            'posted_by_id': user.uid,
-            'posted_by_name': memberName,
-            'posted_at': now,
-          });
-        }
+        // Plan 9: the default group chat, created with the mess. Only the admin
+        // is inside; members are added when they enter the mess.
+        tx.set(convRef, {
+          'type': 'group',
+          'mess_id': messRef.id,
+          'group_name': d.name,
+          'participants': <String>[user.uid],
+          'participant_names': {user.uid: memberName},
+          'last_message': '',
+          'last_message_at': FieldValue.serverTimestamp(),
+          'last_sender_id': '',
+          'unread_count': <String, double>{},
+          'created_at': now,
+        });
 
         tx.set(
           userRef,
@@ -347,10 +413,81 @@ class MessService {
       });
 
       if (created) {
+        // The mess exists now. Rooms / rules are extras: if they fail the user
+        // can add them later from the dashboard, so never fail the whole flow.
+        try {
+          await _writeRoomsAndRules(messRef, d, user, memberName, now);
+        } catch (e) {
+          debugPrint('createMess: rooms/rules not saved: $e');
+        }
         return MessCreated(id: messRef.id, code: code, name: d.name);
       }
     }
     throw StateError('Could not reserve a join code. Please try again.');
+  }
+
+  /// Empty rooms with vacant seats (split as evenly as possible) and the house
+  /// rules, written in batches of [_batchSize] documents.
+  Future<void> _writeRoomsAndRules(
+      DocumentReference<Map<String, dynamic>> messRef,
+      MessDraft d,
+      User user,
+      String memberName,
+      String now,
+      ) async {
+    final docs = <MapEntry<DocumentReference<Map<String, dynamic>>,
+        Map<String, dynamic>>>[];
+
+    if (d.rooms > 0) {
+      final baseSeats = d.seats ~/ d.rooms;
+      final extra = d.seats % d.rooms;
+      for (var r = 0; r < d.rooms; r++) {
+        final roomRef = messRef.collection(Col.rooms).doc();
+        final seatCount = baseSeats + (r < extra ? 1 : 0);
+        docs.add(MapEntry(roomRef, {
+          'name': '${r + 1}',
+          'floor': '',
+          'fixed_rent': null,
+          'seats': [
+            for (var s = 0; s < seatCount; s++)
+              {
+                'id': '${roomRef.id}_${s + 1}',
+                'label': '${r + 1}${String.fromCharCode(65 + s)}',
+                'member_uid': null,
+                'rent': d.seatRent.toDouble(),
+                'vacant': true,
+                'status': 'vacant',
+                'sort_order': s.toDouble(),
+                'facility_keys': <String>[],
+              },
+          ],
+          'facility_keys': <String>[],
+          'custom_facilities': <String>[],
+          'created_at': now,
+          'sort_order': r.toDouble(),
+          'active': true,
+        }));
+      }
+    }
+
+    for (final text in d.rules) {
+      final ruleRef = messRef.collection(Col.rules).doc();
+      docs.add(MapEntry(ruleRef, {
+        'rule_id': ruleRef.id,
+        'text': text,
+        'posted_by_id': user.uid,
+        'posted_by_name': memberName,
+        'posted_at': now,
+      }));
+    }
+
+    for (var i = 0; i < docs.length; i += _batchSize) {
+      final batch = _db.batch();
+      for (final e in docs.skip(i).take(_batchSize)) {
+        batch.set(e.key, e.value);
+      }
+      await batch.commit();
+    }
   }
 
   /// The mess in users/{uid}.current_mess_id, or null when the user has none

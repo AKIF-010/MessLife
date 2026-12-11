@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/live_mess.dart';
 import 'dashboard_screen.dart';
 import 'chats_screen.dart';
 import 'requests_screen.dart';
@@ -10,6 +11,7 @@ import 'requests_screen.dart';
 
 class _MealPlan {
   _MealPlan({
+    required this.slot,
     required this.name,
     required this.shortName,
     required this.time,
@@ -20,12 +22,13 @@ class _MealPlan {
     required this.tint,
   });
 
+  final String slot; // breakfast | lunch | dinner
   final String name;
   final String shortName;
   final String time;
   final String emoji;
-  final int members; // other members eating (sample data)
-  final List<String> items;
+  int members; // members eating this slot today (live)
+  List<String> items; // today's menu, empty until it is set
   final Color accent;
   final Color tint;
 
@@ -58,40 +61,19 @@ class DailyScreen extends StatefulWidget {
 class _DailyScreenState extends State<DailyScreen> {
   static const _maxGuests = 20;
 
-  final List<_MealPlan> _meals = [
-    _MealPlan(
-      name: 'Breakfast',
-      shortName: 'BRE',
-      time: '7:00 – 9:00 AM',
-      emoji: '☕',
-      members: 8,
-      items: const ['পরোটা', 'ডিম ভাজি', 'চা', 'আলু ভাজি'],
-      accent: const Color(0xFFF59E0B),
-      tint: const Color(0xFFFFF8E1),
-    ),
-    _MealPlan(
-      name: 'Lunch',
-      shortName: 'LUN',
-      time: '12:30 – 2:30 PM',
-      emoji: '🍲',
-      members: 10,
-      items: const ['ভাত', 'ডাল', 'মুরগির ঝোল', 'সবজি'],
-      accent: const Color(0xFF0B7A50),
-      tint: const Color(0xFFEAF9F2),
-    ),
-    _MealPlan(
-      name: 'Dinner',
-      shortName: 'DIN',
-      time: '8:00 – 10:00 PM',
-      emoji: '🌙',
-      members: 9,
-      items: const ['ভাত', 'মাছ ভাজা', 'ডাল'],
-      accent: const Color(0xFF5B5BD6),
-      tint: const Color(0xFFEEEEFC),
-    ),
-  ];
+  // slot -> display style (the slots themselves come from the mess settings)
+  static const _styles = {
+    'breakfast': ('Breakfast', 'BRE', '7:00 – 9:00 AM', '☕',
+    Color(0xFFF59E0B), Color(0xFFFFF8E1)),
+    'lunch': ('Lunch', 'LUN', '12:30 – 2:30 PM', '🍲',
+    Color(0xFF0B7A50), Color(0xFFEAF9F2)),
+    'dinner': ('Dinner', 'DIN', '8:00 – 10:00 PM', '🌙',
+    Color(0xFF5B5BD6), Color(0xFFEEEEFC)),
+  };
 
-  final List<int> _guests = [0, 0, 0];
+  /// Only the meal slots this mess has switched on, filled from live data.
+  List<_MealPlan> _meals = [];
+  List<int> _guests = []; // my guests today, same order as [_meals]
 
   bool _paused = false;
   bool _guestOpen = true;
@@ -99,17 +81,89 @@ class _DailyScreenState extends State<DailyScreen> {
 
   int get _active => _paused ? 0 : _meals.where((m) => m.effective).length;
 
+  @override
+  void initState() {
+    super.initState();
+    LiveMess.instance.addListener(_onLive);
+    LiveMess.instance.start();
+  }
+
+  @override
+  void dispose() {
+    LiveMess.instance.removeListener(_onLive);
+    super.dispose();
+  }
+
+  void _onLive() {
+    if (mounted) setState(() {});
+  }
+
+  /// Rebuilds [_meals] / [_guests] from the live Firestore state.
+  void _sync() {
+    final live = LiveMess.instance.state;
+    if (live == null) {
+      _meals = [];
+      _guests = [];
+      return;
+    }
+    final prev = {for (final m in _meals) m.slot: m};
+    final next = <_MealPlan>[];
+    final today = live.todayMine;
+    for (final slot in live.enabledSlotNames) {
+      final st = _styles[slot]!;
+      final m = prev[slot] ??
+          _MealPlan(
+            slot: slot,
+            name: st.$1,
+            shortName: st.$2,
+            time: st.$3,
+            emoji: st.$4,
+            members: 0,
+            items: const [],
+            accent: st.$5,
+            tint: st.$6,
+          );
+      m.always = live.me?.mealPref[slot] ?? false;
+      final todayVal = today == null ? null : (today[slot] ?? 0) > 0;
+      m.today = (todayVal == null || todayVal == m.always) ? null : todayVal;
+      m.members = live.eatersToday[slot] ?? 0;
+      m.items = live.todayMenu[slot] ?? const [];
+      next.add(m);
+    }
+    _meals = next;
+    _guests = [
+      for (final m in next) (live.todayGuests[m.slot] ?? 0).round(),
+    ];
+    // "Paused" = a one-day entry with every meal off although my plan has some.
+    _paused = today != null &&
+        next.any((m) => m.always) &&
+        next.every((m) => (today[m.slot] ?? 0) == 0);
+    if (_tab >= _meals.length) _tab = 0;
+  }
+
+  Future<void> _run(Future<void> Function() job) async {
+    try {
+      await job();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text("Couldn't save: $e")));
+    }
+  }
+
   // ── Actions ──
 
   void _togglePause(bool value) {
     setState(() {
-      _paused = value;
-      // Individual states are kept untouched, so turning pause off brings
-      // the previous breakfast / lunch / dinner states straight back.
       for (final m in _meals) {
         m.pickerOpen = false;
       }
     });
+    // Pause = every meal off for today. Resume = back to my normal plan.
+    _run(() => LiveMess.instance.setToday(mine: {
+      for (final m in _meals) m.slot: value ? false : m.always,
+    }));
   }
 
   void _toggleMeal(_MealPlan m, bool value) {
@@ -128,23 +182,27 @@ class _DailyScreenState extends State<DailyScreen> {
   }
 
   void _chooseScope(_MealPlan m, {required bool todayOnly}) {
-    setState(() {
-      if (todayOnly) {
-        // One-day override; the permanent plan stays as it was.
-        m.today = m.pendingValue == m.always ? null : m.pendingValue;
-      } else {
-        // Permanent change; clears any one-day override.
-        m.always = m.pendingValue;
-        m.today = null;
-      }
-      m.pickerOpen = false;
-    });
+    final v = m.pendingValue;
+    setState(() => m.pickerOpen = false);
+    if (todayOnly) {
+      // One-day change; the permanent plan stays as it was.
+      _run(() => LiveMess.instance.setToday(mine: {m.slot: v}));
+    } else {
+      // Permanent change; also brings today's entry in line with it.
+      _run(() async {
+        await LiveMess.instance.setMealPreference(m.slot, v);
+        if (LiveMess.instance.state?.todayMine != null) {
+          await LiveMess.instance.setToday(mine: {m.slot: v});
+        }
+      });
+    }
   }
 
   void _changeGuests(int index, int delta) {
-    setState(() {
-      _guests[index] = (_guests[index] + delta).clamp(0, _maxGuests);
-    });
+    final next = (_guests[index] + delta).clamp(0, _maxGuests);
+    if (next == _guests[index]) return;
+    _run(() => LiveMess.instance
+        .setToday(guests: {_meals[index].slot: next}));
   }
 
   void _onNav(int index) {
@@ -169,6 +227,7 @@ class _DailyScreenState extends State<DailyScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _sync();
     return Theme(
       data: buildMessLifeTheme(),
       child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -189,23 +248,7 @@ class _DailyScreenState extends State<DailyScreen> {
                   child: ListView(
                     physics: const ClampingScrollPhysics(),
                     padding: const EdgeInsets.fromLTRB(14, 14, 14, 22),
-                    children: [
-                      _buildPlanCard(),
-                      const SizedBox(height: 18),
-                      const Padding(
-                        padding: EdgeInsets.only(left: 6, bottom: 10),
-                        child: Text(
-                          "TODAY'S MENU",
-                          style: TextStyle(
-                            color: MessLifeColors.textPrimary,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 0.8,
-                          ),
-                        ),
-                      ),
-                      _buildMenuCard(),
-                    ],
+                    children: _bodyChildren(),
                   ),
                 ),
               ),
@@ -213,6 +256,85 @@ class _DailyScreenState extends State<DailyScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  List<Widget> _bodyChildren() {
+    final live = LiveMess.instance.state;
+    if (live == null) {
+      return [
+        _infoCard(
+          icon: LiveMess.instance.error != null
+              ? Icons.cloud_off_rounded
+              : Icons.home_work_outlined,
+          title: LiveMess.instance.loading
+              ? 'Loading…'
+              : "You're not in a mess yet",
+          text: 'Create a mess or join one to plan your meals.',
+        ),
+      ];
+    }
+    if (_meals.isEmpty) {
+      return [
+        _infoCard(
+          icon: Icons.no_meals_outlined,
+          title: 'No meal slots are on',
+          text: 'The admin can turn on breakfast, lunch or dinner in the '
+              'mess settings.',
+        ),
+      ];
+    }
+    return [
+      _buildPlanCard(),
+      const SizedBox(height: 18),
+      const Padding(
+        padding: EdgeInsets.only(left: 6, bottom: 10),
+        child: Text(
+          "TODAY'S MENU",
+          style: TextStyle(
+            color: MessLifeColors.textPrimary,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.8,
+          ),
+        ),
+      ),
+      _buildMenuCard(),
+    ];
+  }
+
+  Widget _infoCard(
+      {required IconData icon, required String title, required String text}) {
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: MessLifeColors.border),
+      ),
+      child: Column(
+        children: [
+          Icon(icon, size: 34, color: MessLifeColors.primary),
+          const SizedBox(height: 12),
+          Text(
+            title,
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: MessLifeColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            text,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 13,
+              color: MessLifeColors.textSecondary,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -468,7 +590,9 @@ class _DailyScreenState extends State<DailyScreen> {
   Widget _buildMenuCard() {
     final m = _meals[_tab];
     final eating = !_paused && m.effective;
-    final total = m.members + _guests[_tab];
+    final allGuests =
+        LiveMess.instance.state?.guestsToday[m.slot] ?? 0;
+    final total = m.members + allGuests;
 
     return Container(
       decoration: BoxDecoration(
@@ -601,12 +725,12 @@ class _DailyScreenState extends State<DailyScreen> {
                               ),
                             ],
                           ),
-                          if (_guests[_tab] > 0)
+                          if (allGuests > 0)
                             Padding(
                               padding: const EdgeInsets.only(top: 2),
                               child: Text(
-                                '+ ${_guests[_tab]} guest'
-                                    '${_guests[_tab] == 1 ? '' : 's'}',
+                                '+ $allGuests guest'
+                                    '${allGuests == 1 ? '' : 's'}',
                                 style: TextStyle(
                                   color: m.accent,
                                   fontSize: 11.5,
@@ -634,6 +758,14 @@ class _DailyScreenState extends State<DailyScreen> {
                   ),
                 ),
                 const SizedBox(height: 10),
+                if (m.items.isEmpty)
+                  const Text(
+                    'Menu not set yet',
+                    style: TextStyle(
+                      color: MessLifeColors.textSecondary,
+                      fontSize: 12.5,
+                    ),
+                  ),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,

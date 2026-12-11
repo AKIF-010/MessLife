@@ -21,7 +21,7 @@ class RegistrationData {
     this.bloodGroup,
     this.religion,
     this.emergency,
-    this.verificationDocPath,
+    this.verificationDocPath, // ignored: identity verification is not in v1 (plan 23.12)
   });
 
   final String fullName;
@@ -35,10 +35,12 @@ class RegistrationData {
   final String? bloodGroup;
   final String? religion;
   final Map<String, String>? emergency; // {name, phone, relation}
-  final String? verificationDocPath; // Firebase Storage path (optional)
+  final String? verificationDocPath;
 }
 
 /// Reads/writes users/{uid} (private) and public_profiles/{uid}.
+/// Every field written here must exist in the plan's users schema (3.1) and in
+/// userKeys() of firestore.rules.
 class UserService {
   UserService._();
   static final UserService instance = UserService._();
@@ -58,6 +60,8 @@ class UserService {
 
   /// Returns the existing profile, or creates the base profile
   /// (onboarding_complete = false) from whatever we already know.
+  /// Gender is NEVER guessed (plan 4.7): it stays unset until the user picks it
+  /// in registration, unless a caller passes the user's own choice.
   Future<Map<String, dynamic>> ensureProfile(
       User user, {
         String? fullName,
@@ -73,10 +77,6 @@ class UserService {
     final name = splitFullName(fullName ?? user.displayName ?? '');
     final lastName = name.last.isEmpty ? null : name.last;
 
-    final initialGender = (gender != null && (gender == 'male' || gender == 'female'))
-        ? gender
-        : 'male';
-
     final data = <String, dynamic>{
       'first_name': name.first,
       'last_name': lastName,
@@ -86,8 +86,6 @@ class UserService {
       'avatar_color': null,
       'email': user.email,
       'phone': phone,
-      'gender': initialGender,
-      'gender_updated_at': now,
       'auth_provider': provider,
       'current_mess_id': null,
       'joined_messes': <Map<String, dynamic>>[],
@@ -104,7 +102,7 @@ class UserService {
       'last_active_at': now,
       'pending_request_id': null,
       'account_status': 'active',
-      'deleted_at': null,
+      // no 'deleted_at' on create (set only by the deletion flow, plan 4.5)
       'app_locale': locale,
       'onboarding_complete': false,
       'ui_preferences': {
@@ -113,6 +111,10 @@ class UserService {
       },
       'schema_version': 1.0,
     };
+    if (gender == 'male' || gender == 'female') {
+      data['gender'] = gender;
+      data['gender_updated_at'] = now;
+    }
 
     final batch = _db.batch();
     batch.set(_user(user.uid), data);
@@ -165,10 +167,6 @@ class UserService {
       'onboarding_complete': true,
       'schema_version': 1.0,
     };
-    if (d.verificationDocPath != null) {
-      userData['verification_doc_path'] = d.verificationDocPath;
-      userData['verification_status'] = 'pending';
-    }
     if (existing?['gender'] != d.gender) {
       userData['gender_updated_at'] = now;
     }

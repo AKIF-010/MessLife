@@ -4,6 +4,7 @@ import 'dart:ui' show PathMetric;
 import 'package:flutter/material.dart';
 
 import '../services/auth_service.dart';
+import '../services/live_mess.dart';
 import '../services/user_service.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
@@ -129,15 +130,10 @@ class _Entry {
   int get total => lines.fold(0, (s, l) => s + l.price);
 }
 
-const _allMembers = [
-  'Akif Hossain',
-  'Rakib Hasan',
-  'Solikath Islam',
-  'Sourov Ahmed',
-  'Saiful Alam',
-  'Mushfiq Ullah',
-  'Maruf Hossain',
-];
+/// Real, active members of this mess (live) — the admin first.
+List<String> get _allMembers =>
+    LiveMess.instance.state?.members.map((m) => m.name).toList() ??
+        const <String>[];
 
 // ───────── Screen ─────────
 
@@ -152,79 +148,14 @@ class _BazarScreenState extends State<BazarScreen> {
   int _tab = 0; // 0 = Bazar, 1 = Routine
   String _me = 'You';
 
-  // Sample data until bazar is stored in Firestore.
-  final List<_ShopItem> _list = [
-    _ShopItem('চাল (Rice)', 'Rakib'),
-    _ShopItem('ডাল (Lentils)', 'Sumon'),
-    _ShopItem('সয়াবিন তেল', 'Rakib'),
-    _ShopItem('পেঁয়াজ (Onion)', 'Akif'),
-    _ShopItem('মুরগি (Chicken)', 'Sumon'),
-  ];
+  // Shopping list and weekly duty are not stored yet: they start empty
+  // (no made-up names or items).
+  final List<_ShopItem> _list = [];
+  final Map<String, List<String>> _routine = {};
 
-  final List<_Entry> _entries = [
-    _Entry(date: DateTime(2026, 8, 18), members: ['Maruf Hossain'], lines: const [
-      _Line('Rice', '5 kg', 350),
-      _Line('Lentils', '1 kg', 140),
-      _Line('Oil', '2 L', 330),
-      _Line('Onion', '2 kg', 100),
-    ]),
-    _Entry(date: DateTime(2026, 8, 15), members: ['Rakib Hasan'], lines: const [
-      _Line('Chicken', '2 kg', 560),
-      _Line('Potato', '3 kg', 90),
-      _Line('Egg', '1 dozen', 140),
-      _Line('Tomato', '1 kg', 80),
-      _Line('Fish', '1 kg', 230),
-    ]),
-    _Entry(date: DateTime(2026, 8, 12), members: ['Mushfiq Ullah'], lines: const [
-      _Line('Beef', '1 kg', 800),
-      _Line('Rice', '5 kg', 350),
-      _Line('Onion', '2 kg', 110),
-      _Line('Garlic', '0.5 kg', 60),
-      _Line('Spices', '1 pack', 60),
-    ]),
-    _Entry(date: DateTime(2026, 8, 9), members: ['Saiful Alam'], lines: const [
-      _Line('Lentils', '1 kg', 140),
-      _Line('Onion', '2 kg', 100),
-      _Line('Potato', '2 kg', 60),
-      _Line('Egg', '1 dozen', 140),
-      _Line('Rice', '5 kg', 350),
-      _Line('Fish', '1 kg', 170),
-    ]),
-    _Entry(date: DateTime(2026, 8, 6), members: ['Akif Hossain'], lines: const [
-      _Line('Chicken', '2 kg', 560),
-      _Line('Oil', '2 L', 330),
-      _Line('Rice', '10 kg', 560),
-      _Line('Onion', '1 kg', 55),
-      _Line('Salt', '1 kg', 45),
-    ]),
-    _Entry(
-      date: DateTime(2026, 8, 3),
-      members: ['Sourov Ahmed', 'Mushfiq Ullah'],
-      lines: const [
-        _Line('Lentils', '1 kg', 140),
-        _Line('Onion', '2 kg', 100),
-        _Line('Egg', '2 dozen', 280),
-        _Line('Potato', '5 kg', 350),
-      ],
-    ),
-    _Entry(date: DateTime(2026, 8, 1), members: ['Rakib Hasan'], lines: const [
-      _Line('Rice', '10 kg', 560),
-      _Line('Chicken', '1 kg', 280),
-      _Line('Oil', '1 L', 170),
-      _Line('Lentils', '2 kg', 230),
-    ]),
-  ];
-
-  /// Weekly bazar duty (Saturday first). Sample data until it is stored.
-  final Map<String, List<String>> _routine = {
-    'Saturday': ['Rakib Hasan', 'Sourov Ahmed'],
-    'Sunday': ['Akif Hossain'],
-    'Monday': ['Saiful Alam', 'Mushfiq Ullah'],
-    'Tuesday': ['Maruf Hossain'],
-    'Wednesday': ['Solikath Islam', 'Sourov Ahmed'],
-    'Thursday': ['Rakib Hasan'],
-    'Friday': ['Akif Hossain'],
-  };
+  /// Bazar entries of past months, loaded once per month (current month is live).
+  final Map<String, List<LiveExpense>> _past = {};
+  final Set<String> _loadingPast = {};
 
   static const _weekdayNames = [
     'Monday', 'Tuesday', 'Wednesday', 'Thursday',
@@ -233,16 +164,28 @@ class _BazarScreenState extends State<BazarScreen> {
 
   String get _todayName => _weekdayNames[DateTime.now().weekday - 1];
 
-  late DateTime _viewMonth = DateTime(
-    _entries.first.date.year,
-    _entries.first.date.month,
-  );
+  late DateTime _viewMonth =
+  DateTime(DateTime.now().year, DateTime.now().month);
   final Set<int> _expanded = {};
+
+  LiveMessState? get _live => LiveMess.instance.state;
 
   @override
   void initState() {
     super.initState();
+    LiveMess.instance.addListener(_onLive);
+    LiveMess.instance.start();
     _loadMe();
+  }
+
+  void _onLive() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    LiveMess.instance.removeListener(_onLive);
+    super.dispose();
   }
 
   Future<void> _loadMe() async {
@@ -261,18 +204,63 @@ class _BazarScreenState extends State<BazarScreen> {
 
   int get _left => _list.where((i) => !i.bought).length;
 
+  /// Months the pager can show: creation month .. current month. A mess
+  /// created this month has exactly one month, so nothing older can appear.
   List<DateTime> get _months {
-    final set = <DateTime>{
-      for (final e in _entries) DateTime(e.date.year, e.date.month),
-    };
-    return set.toList()..sort();
+    final live = _live;
+    final now = DateTime.now();
+    final current = DateTime(now.year, now.month);
+    final first = live?.firstMonth ?? current;
+    final out = <DateTime>[];
+    var m = first;
+    while (!m.isAfter(current)) {
+      out.add(m);
+      m = DateTime(m.year, m.month + 1);
+    }
+    return out.isEmpty ? [current] : out;
   }
 
-  List<_Entry> get _monthEntries => _entries
-      .where((e) =>
-  e.date.year == _viewMonth.year && e.date.month == _viewMonth.month)
-      .toList()
-    ..sort((a, b) => b.date.compareTo(a.date));
+  _Entry _toEntry(LiveExpense e) => _Entry(
+    date: e.date,
+    members: e.buyerNames,
+    lines: e.lines.isEmpty
+        ? [_Line('Bazar', '', e.amount)]
+        : [for (final l in e.lines) _Line(l.name, l.qty, l.price)],
+  );
+
+  List<_Entry> get _monthEntries {
+    final live = _live;
+    if (live == null) return const [];
+    final isCurrent = _viewMonth.year == live.monthStart.year &&
+        _viewMonth.month == live.monthStart.month;
+    final source = isCurrent
+        ? live.expenses
+        : (_past[liveMonthKey(_viewMonth)] ?? const <LiveExpense>[]);
+    return [
+      for (final e in source)
+        if (e.status == 'approved') _toEntry(e),
+    ]..sort((a, b) => b.date.compareTo(a.date));
+  }
+
+  Future<void> _loadPast(DateTime month) async {
+    final key = liveMonthKey(month);
+    final live = _live;
+    if (live == null) return;
+    final isCurrent =
+        month.year == live.monthStart.year && month.month == live.monthStart.month;
+    if (isCurrent || _past.containsKey(key) || _loadingPast.contains(key)) {
+      return;
+    }
+    _loadingPast.add(key);
+    try {
+      final list = await LiveMess.instance.loadPastExpenses(month);
+      if (mounted) setState(() => _past[key] = list);
+    } catch (_) {
+      // leave empty; the pager still works
+    } finally {
+      _loadingPast.remove(key);
+    }
+  }
 
   // ── actions ──
 
@@ -298,16 +286,43 @@ class _BazarScreenState extends State<BazarScreen> {
       builder: (_) => const _AddEntrySheet(),
     );
     if (entry == null || !mounted) return;
-    setState(() {
-      _entries.add(entry);
-      _viewMonth = DateTime(entry.date.year, entry.date.month);
-      _expanded.clear();
-    });
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        const SnackBar(content: Text('বাজার এন্ট্রি সেভ হয়েছে')),
+    final live = _live;
+    if (live == null) return;
+    final uids = <String>[
+      for (final n in entry.members)
+        for (final m in live.members)
+          if (m.name == n) m.uid,
+    ];
+    try {
+      await LiveMess.instance.addExpense(
+        date: entry.date,
+        buyerUids: uids,
+        lines: [for (final l in entry.lines) LiveLine(l.name, l.qty, l.price)],
       );
+      if (!mounted) return;
+      setState(() {
+        _viewMonth = DateTime(entry.date.year, entry.date.month);
+        _expanded.clear();
+      });
+      _loadPast(_viewMonth);
+      final pending = live.requireApproval && !live.iAmManager;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(pending
+                ? 'অনুমোদনের জন্য পাঠানো হয়েছে'
+                : 'বাজার এন্ট্রি সেভ হয়েছে'),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text("Couldn't save: ${e is ArgumentError ? e.message : e}")),
+        );
+    }
   }
 
   void _shiftMonth(int delta) {
@@ -319,6 +334,7 @@ class _BazarScreenState extends State<BazarScreen> {
       _viewMonth = months[next];
       _expanded.clear();
     });
+    _loadPast(_viewMonth);
   }
 
   void _onNav(int index) {
@@ -1935,7 +1951,8 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
     final d = await showDatePicker(
       context: context,
       initialDate: _date,
-      firstDate: DateTime(2024),
+      firstDate: LiveMess.instance.state?.firstMonth ??
+          DateTime(now.year, now.month),
       lastDate: DateTime(now.year, now.month, now.day),
     );
     if (d != null) setState(() => _date = d);

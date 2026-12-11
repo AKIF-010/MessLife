@@ -9,6 +9,7 @@ class AuthService {
   static final AuthService instance = AuthService._();
 
   static const _rememberKey = 'remember_me';
+  static const _seenKey = 'has_signed_in_before';
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
   bool _googleInitialized = false;
@@ -24,6 +25,25 @@ class AuthService {
       u.providerData.any((p) => p.providerId == 'google.com')
           ? 'google'
           : 'email';
+
+  // ---- Returning user ----
+  // The Guest Dashboard is only for people who never signed in on this phone.
+  // After a logout (or an app restart while signed out) they get Login.
+  Future<bool> hasSignedInBefore() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_seenKey) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> markSignedIn() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_seenKey, true);
+    } catch (_) {}
+  }
 
   Future<void> _ensureGoogleInit() async {
     if (_googleInitialized) return;
@@ -63,18 +83,22 @@ class AuthService {
         bool remember = true,
       }) async {
     await _setRemember(remember);
-    return _auth.signInWithEmailAndPassword(
+    final cred = await _auth.signInWithEmailAndPassword(
       email: email.trim(),
       password: password,
     );
+    await markSignedIn();
+    return cred;
   }
 
   Future<UserCredential> createAccount(String email, String password) async {
     await _setRemember(true);
-    return _auth.createUserWithEmailAndPassword(
+    final cred = await _auth.createUserWithEmailAndPassword(
       email: email.trim(),
       password: password,
     );
+    await markSignedIn();
+    return cred;
   }
 
   Future<void> sendPasswordReset(String email) {
@@ -105,7 +129,9 @@ class AuthService {
     try {
       await _setRemember(true);
       if (kIsWeb) {
-        return await _auth.signInWithPopup(GoogleAuthProvider());
+        final cred = await _auth.signInWithPopup(GoogleAuthProvider());
+        await markSignedIn();
+        return cred;
       }
       await _ensureGoogleInit();
       final account = await GoogleSignIn.instance.authenticate();
@@ -114,7 +140,9 @@ class AuthService {
         throw FirebaseAuthException(code: 'google-no-token');
       }
       final credential = GoogleAuthProvider.credential(idToken: idToken);
-      return await _auth.signInWithCredential(credential);
+      final cred = await _auth.signInWithCredential(credential);
+      await markSignedIn();
+      return cred;
     } on GoogleSignInException catch (e) {
       if (e.code == GoogleSignInExceptionCode.canceled) return null;
       throw FirebaseAuthException(code: 'google-failed');
