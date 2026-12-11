@@ -5,18 +5,24 @@ import '../../../core/messlife_colors.dart';
 import '../../../widgets/rings_overlay.dart';
 
 class CreateMessHeader extends StatelessWidget {
-  const CreateMessHeader({required this.step, required this.onBack});
+  const CreateMessHeader({super.key, required this.step, required this.onBack});
+
+  /// 0-based index of the current step (0..3).
   final int step;
   final VoidCallback onBack;
 
   static const _titles = [
     'Tell us about the place',
+    'Pin your location',
     'Set up rooms and costs',
     'Finish the house rules',
   ];
 
   @override
   Widget build(BuildContext context) {
+    final total = _titles.length;
+    final current = step.clamp(0, total - 1);
+
     return Container(
       width: double.infinity,
       decoration: const BoxDecoration(
@@ -73,7 +79,7 @@ class CreateMessHeader extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          _titles[step],
+                          _titles[current],
                           style: const TextStyle(
                             fontSize: 21,
                             height: 1.15,
@@ -86,7 +92,7 @@ class CreateMessHeader extends StatelessWidget {
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    '${step + 1}/3',
+                    '${current + 1}/$total',
                     style: const TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.w800,
@@ -98,14 +104,14 @@ class CreateMessHeader extends StatelessWidget {
               const SizedBox(height: 14),
               Row(
                 children: [
-                  for (var i = 0; i < 3; i++) ...[
+                  for (var i = 0; i < total; i++) ...[
                     if (i > 0) const SizedBox(width: 6),
                     Expanded(
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 220),
                         height: 4,
                         decoration: BoxDecoration(
-                          color: i <= step
+                          color: i <= current
                               ? MessLifeColors.brandGreen
                               : Colors.white.withValues(alpha: 0.2),
                           borderRadius: BorderRadius.circular(4),

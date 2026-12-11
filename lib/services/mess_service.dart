@@ -6,18 +6,22 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../core/firestore_paths.dart';
+import '../core/geohash.dart';
 import '../core/money.dart';
 import 'month_service.dart';
 import 'user_service.dart';
 
 /// Everything the "Create a mess" wizard collects.
-/// (Same constructor as before, so create_mess_screen.dart keeps working.)
 class MessDraft {
   MessDraft({
     required this.name,
     required this.type,
     required this.area,
     required this.address,
+    required this.latitude,
+    required this.longitude,
+    required this.geohash,
+    required this.locationPrivacy,
     required this.rooms,
     required this.seats,
     required this.seatRent,
@@ -33,6 +37,15 @@ class MessDraft {
   final String type; // form value: boys | girls | family | coliving
   final String area;
   final String address;
+
+  /// The pinned point (location step). geohash is precision 9.
+  final double latitude;
+  final double longitude;
+  final String geohash;
+
+  /// Plan 21: "exact" | "area_only". Decides what mess_public shows.
+  final String locationPrivacy;
+
   final int rooms;
   final int seats;
   final int seatRent;
@@ -55,6 +68,25 @@ class MessDraft {
     'boys' || 'girls' => 'bachelor',
     _ => 'family',
   };
+
+  /// messes/{id}.position — the exact pin (members only).
+  Map<String, dynamic> get privatePosition => {
+    'geohash': geohash,
+    'geopoint': {'latitude': latitude, 'longitude': longitude},
+  };
+
+  /// mess_public/{id}.position — the exact pin, or for "area_only" a 6-char
+  /// geohash (about 1.2 km) and coordinates rounded to 2 decimals (about 1 km).
+  Map<String, dynamic> get publicPosition {
+    if (locationPrivacy == 'exact') return privatePosition;
+    return {
+      'geohash': encodeGeohash(latitude, longitude, precision: 6),
+      'geopoint': {
+        'latitude': double.parse(latitude.toStringAsFixed(2)),
+        'longitude': double.parse(longitude.toStringAsFixed(2)),
+      },
+    };
+  }
 }
 
 /// An admin can run only ONE mess. Thrown by [MessService.createMess] when the
@@ -95,6 +127,13 @@ class MessSummary {
     required this.memberCount,
     required this.seatRent,
     required this.utilityPerHead,
+    this.roomCount = 0,
+    this.seatCount = 0,
+    this.occupiedSeatCount = 0,
+    this.defaultSeatRent = 0,
+    this.rentDueDay = 5,
+    this.enabledMeals = const [],
+    this.mealCutoffLabel = '',
   });
 
   final String id;
@@ -104,6 +143,59 @@ class MessSummary {
   final int memberCount;
   final int seatRent; // this member's seat rent
   final int utilityPerHead;
+
+  // From messes/{id}.capacity / default_rent / finance_settings / meal_slots
+  final int roomCount;
+  final int seatCount;
+  final int occupiedSeatCount;
+  final int defaultSeatRent; // the mess-wide rent chosen in the wizard
+  final int rentDueDay;
+  final List<String> enabledMeals; // breakfast / lunch / dinner
+  final String mealCutoffLabel; // "HH:mm" as stored
+  int get vacantSeatCount => (seatCount - occupiedSeatCount).clamp(0, seatCount);
+}
+
+/// One seat inside rooms/{roomId}.seats.
+class SeatInfo {
+  const SeatInfo({
+    required this.id,
+    required this.label,
+    required this.memberUid,
+    required this.rent,
+    required this.status,
+  });
+  final String id;
+  final String label;
+  final String? memberUid;
+  final int rent;
+  final String status; // vacant | occupied | reserved | inactive
+  bool get vacant => status == 'vacant';
+
+  factory SeatInfo.fromMap(Map m) => SeatInfo(
+    id: '${m['id'] ?? ''}',
+    label: '${m['label'] ?? ''}',
+    memberUid: m['member_uid'] as String?,
+    rent: roundMoney(toD(m['rent'])).round(),
+    status: (m['status'] as String?) ??
+        ((m['vacant'] as bool? ?? true) ? 'vacant' : 'occupied'),
+  );
+}
+
+/// messes/{id}/rooms/{roomId}
+class RoomInfo {
+  const RoomInfo({
+    required this.id,
+    required this.name,
+    required this.floor,
+    required this.seats,
+    required this.active,
+  });
+  final String id;
+  final String name;
+  final String floor;
+  final List<SeatInfo> seats;
+  final bool active;
+  int get vacantCount => seats.where((s) => s.vacant).length;
 }
 
 /// Writes follow plan v2.3 section 3.2 and firestore.rules:
@@ -216,7 +308,8 @@ class MessService {
       for (final s in const ['breakfast', 'lunch', 'dinner'])
         if (d.meals[s] ?? false) s,
     ];
-    final locationPrivacy = d.genderType == 'male' ? 'exact' : 'area_only';
+    // Chosen on the location step (default: boys exact, others area_only).
+    final locationPrivacy = d.locationPrivacy;
     final areaId = _slug(d.area);
 
     for (var attempt = 0; attempt < 10; attempt++) {
@@ -260,7 +353,7 @@ class MessService {
           'admin_id': user.uid,
           'admin_name': memberName,
           'manager_ids': <String>[],
-          'position': null, // set later from the map pin
+          'position': d.privatePosition, // exact pin from the map
           'area_name': d.area,
           'area_id': areaId,
           'address': d.address,
@@ -324,7 +417,8 @@ class MessService {
           'mess_name': d.name,
           'area_name': d.area,
           'area_id': areaId,
-          'position': null,
+          // exact pin, or a rounded one when location_privacy = area_only
+          'position': d.publicPosition,
           'mess_type': d.messType,
           'gender_type': d.genderType,
           'default_rent': d.seatRent.toDouble(),
@@ -490,6 +584,29 @@ class MessService {
     }
   }
 
+  /// Live list of the mess's rooms and seats (messes/{id}/rooms), as created by
+  /// the wizard. Rooms / seats / rent screens should read from here.
+  Stream<List<RoomInfo>> watchRooms(String messId) {
+    return _db
+        .mess(messId)
+        .collection(Col.rooms)
+        .orderBy('sort_order')
+        .snapshots()
+        .map((snap) => [
+      for (final doc in snap.docs)
+        RoomInfo(
+          id: doc.id,
+          name: '${doc.data()['name'] ?? ''}',
+          floor: '${doc.data()['floor'] ?? ''}',
+          active: (doc.data()['active'] as bool?) ?? true,
+          seats: [
+            for (final m in (doc.data()['seats'] as List? ?? const []))
+              if (m is Map) SeatInfo.fromMap(m),
+          ],
+        ),
+    ]);
+  }
+
   /// The mess in users/{uid}.current_mess_id, or null when the user has none
   /// (or it was deleted).
   Future<MessSummary?> loadCurrentMess(String uid) async {
@@ -524,8 +641,22 @@ class MessService {
       count = agg.count ?? count;
     } catch (_) {}
 
+    final cap = (d['capacity'] as Map?) ?? const {};
+    final slotsMap = (d['meal_slots'] as Map?) ?? const {};
+    final enabledMeals = [
+      for (final s in const ['breakfast', 'lunch', 'dinner'])
+        if ((slotsMap[s] as Map?)?['enabled'] == true) s,
+    ];
+
     return MessSummary(
       id: id,
+      roomCount: toD(cap['room_count']).round(),
+      seatCount: toD(cap['seat_count']).round(),
+      occupiedSeatCount: toD(cap['occupied_seat_count']).round(),
+      defaultSeatRent: roundMoney(toD(d['default_rent'])).round(),
+      rentDueDay: toD(finance['rent_due_day']).round(),
+      enabledMeals: enabledMeals,
+      mealCutoffLabel: (d['meal_cutoff_time'] as String?) ?? '',
       name: (d['mess_name'] as String?) ?? '',
       code: (d['mess_code'] as String?) ?? '',
       role: role,

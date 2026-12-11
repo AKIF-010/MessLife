@@ -8,7 +8,7 @@ import '../widgets/choice_controls.dart';
 import '../widgets/form_parts.dart';
 import '../widgets/summary_line.dart';
 
-/// Step 1: mess name, type, area and address.
+/// Step 1: mess name and type. Area / address are filled on the map step.
 class IdentityStep extends StatelessWidget {
   const IdentityStep({super.key, required this.form, required this.showErrors});
 
@@ -79,6 +79,7 @@ class IdentityStep extends StatelessWidget {
               GridView.count(
                 crossAxisCount: 2,
                 shrinkWrap: true,
+                padding: EdgeInsets.zero,
                 physics: const NeverScrollableScrollPhysics(),
                 mainAxisSpacing: 10,
                 crossAxisSpacing: 10,
@@ -92,50 +93,6 @@ class IdentityStep extends StatelessWidget {
                       onTap: () => form.setType(t.$1),
                     ),
                 ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        MessFormCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.location_on_outlined,
-                      color: MessLifeColors.primary, size: 22),
-                  SizedBox(width: 8),
-                  Text(
-                    'Location',
-                    style: TextStyle(
-                      fontSize: 16.5,
-                      fontWeight: FontWeight.w800,
-                      color: MessLifeColors.textPrimary,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              const MessFieldLabel('AREA'),
-              TextField(
-                controller: form.areaCtrl,
-                textCapitalization: TextCapitalization.words,
-                textInputAction: TextInputAction.next,
-                maxLength: 60,
-                decoration: messFieldDecoration('e.g. Mirpur-10, Dhaka'),
-              ),
-              const SizedBox(height: 12),
-              const MessFieldLabel('FULL ADDRESS'),
-              TextField(
-                controller: form.addressCtrl,
-                minLines: 3,
-                maxLines: 4,
-                maxLength: 160,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: messFieldDecoration(
-                  'House, road, floor and a nearby landmark',
-                ),
               ),
             ],
           ),
