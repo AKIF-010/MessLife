@@ -986,6 +986,8 @@ class LiveMess extends ChangeNotifier {
 
   /// Saves a bazar entry. Counts toward this month's total straight away
   /// unless the mess requires approval (then it waits as "pending").
+  /// The month's cached total_bazar_cost / meal_rate are updated in the SAME
+  /// transaction, exactly as the Security Rules demand.
   Future<void> addExpense({
     required DateTime date,
     required List<String> buyerUids,
@@ -1008,42 +1010,48 @@ class LiveMess extends ChangeNotifier {
     final ref = base.collection('expenses').doc();
     final now = UserService.nowIso();
 
-    final batch = _db.batch();
-    batch.set(ref, {
-      'expense_id': ref.id,
-      'entry_mode': 'itemized',
-      'items': [
-        for (final l in lines)
-              () {
-            final q = _splitQty(l.qty);
-            return {
-              'item_key': null,
-              'variety_key': null,
-              'display_name': l.name,
-              'quantity': q.$1,
-              'unit': q.$2,
-              'price': l.price.toDouble(),
-            };
-          }(),
-      ],
-      'amount': amount.toDouble(),
-      'buyer_ids': buyerUids,
-      'buyer_names': [for (final u in buyerUids) s.nameOf(u)],
-      'date': liveDateId(d),
-      'timestamp': now,
-      'status': approved ? 'approved' : 'pending',
-      'is_verified': false,
-      'created_by': s.myUid,
-      'is_deleted': false,
+    await _db.runTransaction((tx) async {
+      var total = 0.0;
+      var meals = 0.0;
+      if (approved) {
+        final m = (await tx.get(base)).data() ?? const {};
+        total = _n(m['total_bazar_cost']);
+        meals = _n(m['total_mess_meals']);
+      }
+      tx.set(ref, {
+        'expense_id': ref.id,
+        'entry_mode': 'itemized',
+        'items': [
+          for (final l in lines)
+                () {
+              final q = _splitQty(l.qty);
+              return {
+                'item_key': null,
+                'variety_key': null,
+                'display_name': l.name,
+                'quantity': q.$1,
+                'unit': q.$2,
+                'price': l.price.toDouble(),
+              };
+            }(),
+        ],
+        'amount': amount.toDouble(),
+        'buyer_ids': buyerUids,
+        'buyer_names': [for (final u in buyerUids) s.nameOf(u)],
+        'date': liveDateId(d),
+        'timestamp': now,
+        'status': approved ? 'approved' : 'pending',
+        'is_verified': false,
+        'created_by': s.myUid,
+        'is_deleted': false,
+      });
+      if (approved) {
+        final nb = total + amount;
+        final rate =
+        meals > 0 ? double.parse((nb / meals).toStringAsFixed(2)) : 0.0;
+        tx.update(base, {'total_bazar_cost': nb, 'meal_rate': rate});
+      }
     });
-    if (approved) {
-      batch.set(
-        base,
-        {'total_bazar_cost': FieldValue.increment(amount.toDouble())},
-        SetOptions(merge: true),
-      );
-    }
-    await batch.commit();
   }
 
   /// Permanent plan ("Always"): users' meal_preference on my member document.
@@ -1059,14 +1067,19 @@ class LiveMess extends ChangeNotifier {
   }
 
   /// One-day plan ("Today only") and guests, written together so the day's
-  /// meal total (my meals + my guests) is always consistent.
+  /// meal total (my meals + my guests) is always consistent. The month's
+  /// cached total_mess_meals / meal_rate move by the same amount in the same
+  /// transaction (Security Rules require them to agree).
   Future<void> setToday({
     Map<String, bool>? mine,
     Map<String, int>? guests,
   }) async {
     final s = _need();
+    final mess = _mess;
+    if (mess == null) throw StateError('You are not in a mess yet.');
     final base = _monthRef(s.messId, s.monthKey);
     final id = s.todayId;
+    final slotsRaw = mess['meal_slots'];
 
     final mineNow = {
       for (final k in const ['breakfast', 'lunch', 'dinner'])
@@ -1095,38 +1108,55 @@ class LiveMess extends ChangeNotifier {
     };
 
     final mealsRef = base.collection('meals').doc(id);
-    final mealDocExists = _meals.any((d) => _s(d['date']) == id);
-    final batch = _db.batch();
-    if (mealDocExists) {
-      batch.update(mealsRef, {'member_meals.${s.myUid}': entry});
-    } else {
-      batch.set(mealsRef, {
-        'date': id,
-        'is_locked': false,
-        'status': 'open',
-        'slots_snapshot': {
-          for (final k in const ['breakfast', 'lunch', 'dinner'])
-            k: {'enabled': s.slots[k] ?? false, 'weight': 1.0},
-        },
-        'member_meals': {s.myUid: entry},
-      });
-    }
-    if (guests != null) {
-      batch.set(
-        base.collection('guest_meals').doc(id),
-        {
+    await _db.runTransaction((tx) async {
+      final monthSnap = await tx.get(base);
+      final daySnap = await tx.get(mealsRef);
+      final month = monthSnap.data() ?? const {};
+
+      var oldTotal = 0.0;
+      final mm = daySnap.data()?['member_meals'];
+      if (mm is Map && mm[s.myUid] is Map) {
+        oldTotal = _n((mm[s.myUid] as Map)['total']);
+      }
+      final delta = (own + guestTotal) - oldTotal;
+
+      if (daySnap.exists) {
+        tx.update(mealsRef, {'member_meals.${s.myUid}': entry});
+      } else {
+        tx.set(mealsRef, {
           'date': id,
-          'by_user': {
-            s.myUid: {
-              for (final k in const ['breakfast', 'lunch', 'dinner'])
-                k: (s.slots[k] ?? false) ? guestsNow[k]!.toDouble() : 0.0,
+          'is_locked': false,
+          'status': 'open',
+          // must equal the mess's meal_slots exactly (Security Rules)
+          'slots_snapshot': slotsRaw,
+          'member_meals': {s.myUid: entry},
+        });
+      }
+      if (guests != null) {
+        tx.set(
+          base.collection('guest_meals').doc(id),
+          {
+            'date': id,
+            'by_user': {
+              s.myUid: {
+                for (final k in const ['breakfast', 'lunch', 'dinner'])
+                  k: (s.slots[k] ?? false) ? guestsNow[k]!.toDouble() : 0.0,
+              },
             },
           },
-        },
-        SetOptions(merge: true),
-      );
-    }
-    await batch.commit();
+          SetOptions(merge: true),
+        );
+      }
+      if (delta != 0) {
+        final bazar = _n(month['total_bazar_cost']);
+        final newMeals =
+        (_n(month['total_mess_meals']) + delta).clamp(0.0, double.infinity);
+        final rate = newMeals > 0
+            ? double.parse((bazar / newMeals).toStringAsFixed(2))
+            : 0.0;
+        tx.update(base, {'total_mess_meals': newMeals, 'meal_rate': rate});
+      }
+    });
   }
 
   /// Bazar entries of a PAST month (read once; only months the mess existed).

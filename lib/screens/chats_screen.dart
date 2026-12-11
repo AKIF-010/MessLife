@@ -1,6 +1,11 @@
 // File: lib/screens/chats_screen.dart
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/material.dart';
 
+import '../services/chat_live.dart';
+import '../services/live_mess.dart';
 import 'bazar_screen.dart';
 import 'daily_screen.dart';
 import 'dashboard_screen.dart';
@@ -15,6 +20,9 @@ enum _Role { none, admin, manager, member }
 class _Chat {
   _Chat({
     required this.id,
+    required this.roomId,
+    required this.type,
+    required this.names,
     required this.name,
     required this.group,
     required this.last,
@@ -27,35 +35,32 @@ class _Chat {
   });
 
   final String id;
+
+  /// Firestore conversation id (group = messId, direct = dm_<a>_<b>).
+  final String roomId;
+  final String type; // group | internal | external
+
+  /// uid -> name of everybody in this conversation.
+  final Map<String, String> names;
   final String name;
   final _Group group;
   final _Role role;
-  String last;
-  String time;
+  final String last;
+  final String time;
   final Color color;
   final bool online;
-  int unread;
+  final int unread;
 
   /// Extra line for the mess group, e.g. "7 members".
   final String? subtitle;
-
-  /// Messages of this conversation (kept while the app is open).
-  final List<_Msg> messages = [];
-  bool _seeded = false;
-
-  /// First time the chat is opened, show their last message as history.
-  void seedOnce() {
-    if (_seeded) return;
-    _seeded = true;
-    if (time.isNotEmpty) messages.add(_Msg(last, mine: false, time: time));
-  }
 }
 
 class _Msg {
-  _Msg(this.text, {required this.mine, required this.time});
+  _Msg(this.text, {required this.mine, required this.time, this.sender});
   final String text;
   final bool mine;
   final String time;
+  final String? sender; // group chats: who wrote it
 }
 
 // ───────── Chat list screen ─────────
@@ -71,122 +76,129 @@ class _ChatsScreenState extends State<ChatsScreen> {
   final _searchCtrl = TextEditingController();
   String _query = '';
 
-  // Sample data until chats are stored in Firestore.
-  final List<_Chat> _chats = [
-    _Chat(
-      id: 'g',
-      name: 'Mess Group',
-      group: _Group.mess,
-      last: "I think it's Rakib and Sumon today.",
-      time: '1:18 PM',
-      color: const Color(0xFF0A3E52),
-      unread: 2,
-      subtitle: '7 members',
-    ),
-    _Chat(
-      id: 'a1',
-      name: 'Rakib Hasan',
-      group: _Group.admin,
-      role: _Role.admin,
-      last: "Nice, I'll add it to the log.",
-      time: '10:05 AM',
-      color: const Color(0xFF0E96A6),
-      online: true,
-    ),
-    _Chat(
-      id: 'a2',
-      name: 'Akif Hossain',
-      group: _Group.admin,
-      role: _Role.manager,
-      last: 'Ok, no problem. Let me know.',
-      time: 'Yesterday',
-      color: const Color(0xFF0C3B4A),
-      online: true,
-    ),
-    _Chat(
-      id: 'm1',
-      name: 'Solikath Islam',
-      group: _Group.member,
-      role: _Role.member,
-      last: 'Hey, what time is dinner?',
-      time: '8:00 PM',
-      color: const Color(0xFF8E24AA),
-    ),
-    _Chat(
-      id: 'm2',
-      name: 'Sourov Ahmed',
-      group: _Group.member,
-      role: _Role.member,
-      last: 'Can I skip lunch tomorrow?',
-      time: 'Yesterday',
-      color: const Color(0xFFE85D04),
-    ),
-    _Chat(
-      id: 'm3',
-      name: 'Saiful Alam',
-      group: _Group.member,
-      role: _Role.member,
-      last: 'Power cut again last night 😤',
-      time: '7:30 AM',
-      color: const Color(0xFF1B5E20),
-      online: true,
-    ),
-    _Chat(
-      id: 'm4',
-      name: 'Mushfiq Ullah',
-      group: _Group.member,
-      role: _Role.member,
-      last: 'Added chicken to bazar list.',
-      time: '9:00 AM',
-      color: const Color(0xFF880E4F),
-    ),
-    _Chat(
-      id: 'm5',
-      name: 'Maruf Hossain',
-      group: _Group.member,
-      role: _Role.member,
-      last: 'Running late, save dinner for me please.',
-      time: '7:45 PM',
-      color: const Color(0xFF37474F),
-    ),
-    _Chat(
-      id: 'c1',
-      name: 'Rahim Uddin',
-      group: _Group.contact,
-      last: 'Hey! Saw your mess on the app.',
-      time: 'Yesterday',
-      color: const Color(0xFFD62828),
-    ),
-    _Chat(
-      id: 'c2',
-      name: 'Karim Sheikh',
-      group: _Group.contact,
-      last: 'Is there a seat available?',
-      time: '2 days ago',
-      color: const Color(0xFF7C3AED),
-      online: true,
-    ),
-    _Chat(
-      id: 'c3',
-      name: 'Nayem Islam',
-      group: _Group.contact,
-      last: 'No messages yet',
-      time: '',
-      color: const Color(0xFF0284C7),
-    ),
-    _Chat(
-      id: 'c4',
-      name: 'Farhan Ali',
-      group: _Group.contact,
-      last: "What's the rent at your mess?",
-      time: '3 days ago',
-      color: const Color(0xFF0F9D6B),
-      online: true,
-    ),
+  List<_Chat> _chats = [];
+
+  static const _palette = [
+    Color(0xFF0E96A6), Color(0xFF8E24AA), Color(0xFFE85D04),
+    Color(0xFF1B5E20), Color(0xFF880E4F), Color(0xFF37474F),
+    Color(0xFF7C3AED), Color(0xFF0284C7), Color(0xFF0F9D6B),
   ];
+
+  static const _mon = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  static String _stamp(DateTime? t) {
+    if (t == null) return '';
+    final n = DateTime.now();
+    final sameDay = t.year == n.year && t.month == n.month && t.day == n.day;
+    if (sameDay) {
+      final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
+      return '$h:${t.minute.toString().padLeft(2, '0')} ${t.hour >= 12 ? 'PM' : 'AM'}';
+    }
+    final y = n.subtract(const Duration(days: 1));
+    if (t.year == y.year && t.month == y.month && t.day == y.day) {
+      return 'Yesterday';
+    }
+    return '${_mon[t.month - 1]} ${t.day}';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    LiveMess.instance.addListener(_onLive);
+    ChatLive.instance.addListener(_onLive);
+    LiveMess.instance.start();
+  }
+
+  void _onLive() {
+    if (mounted) setState(() {});
+  }
+
+  /// Contacts = the real members of THIS mess (+ the group chat), so a mess
+  /// with only its admin shows just the group, and every new member appears
+  /// here as soon as they join.
+  void _sync() {
+    final live = LiveMess.instance.state;
+    if (live == null) {
+      _chats = [];
+      return;
+    }
+    final rooms = ChatLive.instance.rooms;
+    final me = live.myUid;
+    final out = <_Chat>[];
+
+    String lastOf(ChatRoomInfo? r) {
+      if (r == null || r.lastMessage.isEmpty) return 'No messages yet';
+      return r.lastSender == me ? 'You: ${r.lastMessage}' : r.lastMessage;
+    }
+
+    final g = rooms[live.messId];
+    final n = live.members.length;
+    if (g != null) {
+      out.add(_Chat(
+        id: 'g',
+        roomId: live.messId,
+        type: 'group',
+        names: {for (final m in live.members) m.uid: m.name},
+        name: live.messName.isEmpty ? 'Mess Group' : live.messName,
+        group: _Group.mess,
+        last: lastOf(g),
+        time: _stamp(g?.lastAt),
+        color: const Color(0xFF0A3E52),
+        unread: g?.unread ?? 0,
+        subtitle: '${g.participants.length} of $n ${n == 1 ? 'member' : 'members'}',
+      ));
+    }
+
+    var i = 0;
+    for (final m in live.members) {
+      if (m.isMe) continue;
+      final id = ChatLive.directId(me, m.uid);
+      final r = rooms[id];
+      final staff = m.isAdmin || m.isManager;
+      out.add(_Chat(
+        id: id,
+        roomId: id,
+        type: 'internal',
+        names: {me: live.me?.name ?? 'Me', m.uid: m.name},
+        name: m.name,
+        group: staff ? _Group.admin : _Group.member,
+        role: m.isAdmin
+            ? _Role.admin
+            : (m.isManager ? _Role.manager : _Role.member),
+        last: lastOf(r),
+        time: _stamp(r?.lastAt),
+        color: _palette[(i++) % _palette.length],
+        unread: r?.unread ?? 0,
+      ));
+    }
+
+    // people from "Find a mess" (external chats)
+    for (final r in rooms.values) {
+      if (r.type != 'external') continue;
+      final other = r.participants.firstWhere((p) => p != me, orElse: () => '');
+      out.add(_Chat(
+        id: r.id,
+        roomId: r.id,
+        type: 'external',
+        names: r.names,
+        name: r.names[other] ?? 'Contact',
+        group: _Group.contact,
+        last: lastOf(r),
+        time: _stamp(r.lastAt),
+        color: _palette[(i++) % _palette.length],
+        unread: r.unread,
+      ));
+    }
+    _chats = out;
+  }
 
   @override
   void dispose() {
+    LiveMess.instance.removeListener(_onLive);
+    ChatLive.instance.removeListener(_onLive);
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -203,7 +215,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
   }
 
   Future<void> _open(_Chat chat) async {
-    setState(() => chat.unread = 0);
+    ChatLive.instance.markRead(chat.roomId);
     FocusScope.of(context).unfocus();
     await Navigator.of(context).push(
       MaterialPageRoute(
@@ -240,6 +252,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _sync();
     final mess = _of(_Group.mess);
     final admin = _of(_Group.admin);
     final members = _of(_Group.member);
@@ -677,28 +690,47 @@ class _ConversationState extends State<_ConversationScreen> {
   final _input = TextEditingController();
   final _scroll = ScrollController();
 
-  List<_Msg> get _messages => widget.chat.messages;
+  List<_Msg> _messages = [];
+  StreamSubscription<List<ChatMsg>>? _sub;
+
+  static String _fmt(DateTime? t) {
+    if (t == null) return '';
+    final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    return '$h:${t.minute.toString().padLeft(2, '0')} ${t.hour >= 12 ? 'PM' : 'AM'}';
+  }
 
   @override
   void initState() {
     super.initState();
-    widget.chat.seedOnce();
     _input.addListener(() => setState(() {})); // tint the send icon
-    WidgetsBinding.instance.addPostFrameCallback((_) => _toBottom(jump: true));
+    final me = LiveMess.instance.state?.myUid ?? '';
+    final chat = widget.chat;
+    _sub = ChatLive.instance.messages(chat.roomId).listen((list) {
+      if (!mounted) return;
+      setState(() {
+        _messages = [
+          for (final m in list)
+            _Msg(
+              m.text,
+              mine: m.senderId == me,
+              time: m.pending ? 'Sending…' : _fmt(m.at),
+              sender: chat.group == _Group.mess && m.senderId != me
+                  ? liveFirstWord(chat.names[m.senderId] ?? '')
+                  : null,
+            ),
+        ];
+      });
+      ChatLive.instance.markRead(chat.roomId);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _toBottom());
+    }, onError: (Object e) => debugPrint('messages: $e'));
   }
 
   @override
   void dispose() {
+    _sub?.cancel();
     _input.dispose();
     _scroll.dispose();
     super.dispose();
-  }
-
-  static String _now() {
-    final n = DateTime.now();
-    final h = n.hour % 12 == 0 ? 12 : n.hour % 12;
-    final m = n.minute.toString().padLeft(2, '0');
-    return '$h:$m ${n.hour >= 12 ? 'PM' : 'AM'}';
   }
 
   void _toBottom({bool jump = false}) {
@@ -715,17 +747,25 @@ class _ConversationState extends State<_ConversationScreen> {
     }
   }
 
-  void _send() {
+  Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty) return;
-    final time = _now();
-    setState(() {
-      _messages.add(_Msg(text, mine: true, time: time));
-      widget.chat.last = 'You: $text';
-      widget.chat.time = time;
-    });
     _input.clear();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _toBottom());
+    final c = widget.chat;
+    try {
+      await ChatLive.instance.send(
+        roomId: c.roomId,
+        type: c.type,
+        text: text,
+        names: c.names,
+        messId: LiveMess.instance.state?.messId,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text("Couldn't send: $e")));
+    }
   }
 
   void _go(int index) {
@@ -942,6 +982,18 @@ class _Bubble extends StatelessWidget {
         crossAxisAlignment:
         mine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
         children: [
+          if (msg.sender != null && msg.sender!.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 0, 6, 3),
+              child: Text(
+                msg.sender!,
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: MessLifeColors.textSecondary,
+                ),
+              ),
+            ),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             constraints: BoxConstraints(

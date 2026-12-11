@@ -20,6 +20,10 @@ import 'widgets/mess_created_view.dart';
 ///   identity_step  ->  capacity_step  ->  routine_step
 /// All typed values live in [CreateMessForm]; this screen only handles the
 /// step, the validation display and the final submit.
+///
+/// Reached from the guest dashboard (Login -> Registration -> here) or from the
+/// no-mess home. When it finishes it opens a fresh [HomeScreen], which shows
+/// the dashboard of the new mess.
 class CreateMessScreen extends StatefulWidget {
   const CreateMessScreen({super.key});
 
@@ -38,7 +42,7 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
   void initState() {
     super.initState();
     _form.addListener(_onFormChanged);
-    _checkAlreadyAdmin();
+    _checkAlreadyInMess();
   }
 
   @override
@@ -89,24 +93,39 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
       ..showSnackBar(SnackBar(content: Text(text)));
   }
 
-  // ── one mess per admin ──
+  // ── one mess per user (plan 5.1) ──
 
-  /// An admin can only have one mess: stop here, before the wizard is filled.
-  Future<void> _checkAlreadyAdmin() async {
+  /// A user is in one mess at a time and an admin manages only one: stop here,
+  /// before the wizard is filled. The createMess transaction and the Firestore
+  /// rules enforce the same thing, so an offline failure of this check is safe.
+  Future<void> _checkAlreadyInMess() async {
     final user = AuthService.instance.currentUser;
     if (user == null) return;
     try {
+      String? title;
+      String? body;
+
       final mine = await MessService.instance.adminMessOf(user.uid);
-      if (mine == null || !mounted) return;
+      if (mine != null) {
+        title = 'You already have a mess';
+        body = 'You are the admin of "${mine.name}". An admin can only '
+            'manage one mess, so you cannot create another.';
+      } else {
+        final currentId = await MessService.instance.currentMessIdOf(user.uid);
+        if (currentId != null) {
+          title = 'You are already in a mess';
+          body = 'You can only be a member of one mess at a time. Leave your '
+              'current mess before creating a new one.';
+        }
+      }
+      if (title == null || !mounted) return;
+
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
-          title: const Text('You already have a mess'),
-          content: Text(
-            'You are the admin of "${mine.name}". An admin can only manage '
-                'one mess, so you cannot create another.',
-          ),
+          title: Text(title!),
+          content: Text(body!),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(),
@@ -173,12 +192,17 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
       if (!mounted) return;
       setState(() => _creating = false);
       _snack(e.toString());
+    } on AlreadyInMessException catch (e) {
+      if (!mounted) return;
+      setState(() => _creating = false);
+      _snack(e.toString());
     } on FirebaseException catch (e) {
       if (!mounted) return;
       setState(() => _creating = false);
       _snack(
         e.code == 'permission-denied'
-            ? 'Permission denied. Publish the Firestore rules for messes first.'
+            ? 'Permission denied. Finish your profile setup and publish the '
+            'latest Firestore rules, then try again.'
             : e.code == 'unavailable'
             ? 'No connection. Check your internet and try again.'
             : 'Could not create the mess (${e.code}).',
@@ -191,7 +215,8 @@ class _CreateMessScreenState extends State<CreateMessScreen> {
   }
 
   void _openDashboard() {
-    // Fresh dashboard: it loads the user's new mess from Firestore.
+    // Fresh home: it loads the user's new mess from Firestore and shows the
+    // dashboard (HomeScreen -> DashboardScreen).
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const HomeScreen()),
           (_) => false,

@@ -113,54 +113,61 @@ class ChatLive extends ChangeNotifier {
     });
   }
 
-  /// Keeps the mess group chat in step with the real member list.
-  /// Admin / managers create it and keep `participants` exact; any other
-  /// member just adds themself if they are missing (Security Rules allow it).
+  /// Group chat housekeeping, exactly as the Security Rules allow:
+  ///  * an admin / manager creates it (participants = only themself);
+  ///  * managers may only REMOVE people who left the mess;
+  ///  * people are ADDED only by themselves inside their "Enter the Mess"
+  ///    write set — use [selfJoinGroupUpdate] there (see below).
   Future<void> sync(LiveMessState s) async {
     final uid = _uid;
-    if (uid == null) return;
-    final uids = s.members.map((m) => m.uid).toList()..sort();
-    final sig = '${s.messId}|${s.iAmManager}|${uids.join(',')}|${rooms.containsKey(s.messId)}';
+    if (uid == null || !s.iAmManager) return;
+    final uids = s.members.map((m) => m.uid).toSet();
+    final room = rooms[s.messId];
+    final sig =
+        '${s.messId}|${(uids.toList()..sort()).join(',')}|${room?.participants.length}';
     if (sig == _lastSync) return;
     _lastSync = sig;
 
     final ref = _db.collection('conversations').doc(s.messId);
-    final names = {for (final m in s.members) m.uid: m.name};
-    final room = rooms[s.messId];
     try {
-      if (s.iAmManager) {
-        if (room == null) {
-          await ref.set({
-            'type': 'group',
-            'mess_id': s.messId,
-            'group_name': s.messName,
-            'participants': uids,
-            'participant_names': names,
-            'last_message': '',
-            'last_message_at': null,
-            'last_sender_id': '',
-            'unread_count': <String, dynamic>{},
-            'deleted_for': <String>[],
-            'blocked_by': <String>[],
-            'created_at': DateTime.now().toIso8601String(),
-          });
-        } else {
-          final cur = [...room.participants]..sort();
-          if (cur.join(',') != uids.join(',')) {
-            await ref.update({'participants': uids, 'participant_names': names});
-          }
-        }
-      } else if (room == null || !room.participants.contains(uid)) {
-        await ref.update({
-          'participants': FieldValue.arrayUnion([uid]),
-          'participant_names.$uid': names[uid] ?? '',
+      if (room == null) {
+        await ref.set({
+          'type': 'group',
+          'mess_id': s.messId,
+          'group_name': s.messName,
+          'participants': [uid],
+          'participant_names': {uid: s.nameOf(uid)},
+          'last_message': '',
+          'last_message_at': null,
+          'last_sender_id': '',
+          'unread_count': <String, dynamic>{},
+          'deleted_for': <String>[],
+          'blocked_by': <String>[],
+          'created_at': DateTime.now().toIso8601String(),
         });
+      } else {
+        final stay = room.participants.where(uids.contains).toList();
+        if (stay.length != room.participants.length) {
+          await ref.update({
+            'participants': stay,
+            'participant_names': {for (final p in stay) p: s.nameOf(p)},
+          });
+        }
       }
     } catch (e) {
       debugPrint('group chat sync: $e');
-      _lastSync = null; // try again on the next change
+      _lastSync = null;
     }
   }
+
+  /// Put this in the SAME batch / transaction as the new member's own member
+  /// document when they press "Enter the Mess":
+  ///   tx.update(db.collection('conversations').doc(messId),
+  ///       ChatLive.selfJoinGroupUpdate(uid, name));
+  static Map<String, dynamic> selfJoinGroupUpdate(String uid, String name) => {
+    'participants': FieldValue.arrayUnion([uid]),
+    'participant_names.$uid': name,
+  };
 
   Stream<List<ChatMsg>> messages(String roomId) {
     return _db
@@ -197,7 +204,10 @@ class ChatLive extends ChangeNotifier {
     if (me == null || t.isEmpty) return;
     final convRef = _db.collection('conversations').doc(roomId);
     final msgRef = convRef.collection('messages').doc();
-    final others = names.keys.where((k) => k != me).toList();
+    final room = rooms[roomId];
+    final others = (room?.participants ?? names.keys.toList())
+        .where((k) => k != me)
+        .toList();
     final batch = _db.batch();
 
     batch.set(msgRef, {
