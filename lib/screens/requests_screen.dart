@@ -592,7 +592,9 @@ class _PendingCard extends StatelessWidget {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    isMeal ? r.detail : 'Requesting to join Al-Amin Mess',
+                    isMeal
+                        ? r.detail
+                        : 'Requesting to join ${LiveMess.instance.state?.messName ?? 'your mess'}',
                     style: const TextStyle(
                       fontSize: 12.5,
                       color: MessLifeColors.textSecondary,

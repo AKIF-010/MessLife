@@ -8,6 +8,7 @@ import '../services/auth_flow.dart';
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
 import '../widgets/common_widgets.dart';
+import '../widgets/busy_overlay.dart';
 import '../widgets/phone_field.dart';
 
 /// Post-login registration, 3 steps:
@@ -255,15 +256,17 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
     setState(() => _saving = true);
     try {
-      // Writes users/{uid} (onboarding_complete = true) and public_profiles/{uid}.
-      await UserService.instance.completeRegistration(
-        user,
-        data,
-        locale: LanguageScope.of(context).code,
-      );
-      // Setup done: AuthFlow returns to the screen that asked for login
-      // (e.g. the guest "Create a mess" button, which then opens the wizard).
-      await AuthFlow.advance();
+      await Busy.run(() async {
+        // Writes users/{uid} (onboarding_complete = true) and public_profiles/{uid}.
+        await UserService.instance.completeRegistration(
+          user,
+          data,
+          locale: LanguageScope.of(context).code,
+        );
+        // Setup done: AuthFlow returns to the screen that asked for login
+        // (e.g. the guest "Create a mess" button, which then opens the wizard).
+        await AuthFlow.advance();
+      });
     } catch (_) {
       if (!mounted) return;
       showAppSnack(context, context.tr('errSave'));

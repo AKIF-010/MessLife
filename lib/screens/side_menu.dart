@@ -8,7 +8,6 @@ import '../services/user_service.dart';
 import 'account_screen.dart';
 import 'admin_panel_screen.dart';
 import 'dashboard_screen.dart';
-import 'login_screen.dart';
 import 'members_screen.dart';
 import 'monthly_summary_screen.dart';
 import 'rooms_seats_screen.dart';
@@ -17,6 +16,8 @@ import 'shared_info_screen.dart';
 import 'statistics_screen.dart';
 import 'system_guide_screen.dart';
 import 'to_let_screen.dart';
+import '../widgets/busy_overlay.dart';
+import 'guest_dashboard_screen.dart';
 
 /// Height of DashboardBottomNavigation. The menu stops above it so the
 /// bottom bar stays visible, as in the design.
@@ -160,9 +161,17 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
 
   Future<void> _logout() async {
     final nav = Navigator.of(context);
-    await AuthService.instance.signOut();
+
+    try {
+      await Busy.run(() => AuthService.instance.signOut());
+    } catch (_) {
+      return;
+    }
+
     nav.pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const LoginScreen()),
+      MaterialPageRoute(
+        builder: (_) => const GuestDashboardScreen(),
+      ),
           (_) => false,
     );
   }

@@ -14,6 +14,8 @@ import 'dashboard_screen.dart';
 import 'guest_dashboard_screen.dart';
 import 'placeholder_screens.dart';
 import 'settings_screen.dart';
+import '../widgets/busy_overlay.dart';
+import 'join_with_code_screen.dart';
 
 /// Post-login home. One screen handles every case:
 ///   not signed in          -> GuestDashboardScreen
@@ -106,12 +108,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _logout() async {
     Navigator.of(context).pop(); // close the side menu
+
     try {
-      await AuthService.instance.signOut();
+      await Busy.run(() => AuthService.instance.signOut());
     } catch (_) {
       if (mounted) showAppSnack(context, context.tr('errGeneric'));
       return;
     }
+
     AuthFlow.navKey.currentState?.pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const GuestDashboardScreen()),
           (_) => false,
@@ -273,9 +277,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           title: context.tr('joinCode'),
                           subtitle: context.tr('joinCodeSub'),
                           color: AppColors.cardMintAlt,
-                          onTap: () => _push(
-                            const ComingSoonScreen(titleKey: 'joinCode'),
-                          ),
+                          onTap: () => _push(const JoinWithCodeScreen()),
                         ),
                       ],
                     ),

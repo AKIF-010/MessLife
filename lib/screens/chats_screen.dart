@@ -1,4 +1,4 @@
-// File: lib/screens/chats_screen.dart
+
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show debugPrint;
@@ -57,6 +57,7 @@ class _Chat {
 
 class _Msg {
   _Msg(this.text, {required this.mine, required this.time, this.sender});
+
   final String text;
   final bool mine;
   final String time;
@@ -78,10 +79,18 @@ class _ChatsScreenState extends State<ChatsScreen> {
 
   List<_Chat> _chats = [];
 
+  bool get _hasMess => LiveMess.instance.state != null;
+
   static const _palette = [
-    Color(0xFF0E96A6), Color(0xFF8E24AA), Color(0xFFE85D04),
-    Color(0xFF1B5E20), Color(0xFF880E4F), Color(0xFF37474F),
-    Color(0xFF7C3AED), Color(0xFF0284C7), Color(0xFF0F9D6B),
+    Color(0xFF0E96A6),
+    Color(0xFF8E24AA),
+    Color(0xFFE85D04),
+    Color(0xFF1B5E20),
+    Color(0xFF880E4F),
+    Color(0xFF37474F),
+    Color(0xFF7C3AED),
+    Color(0xFF0284C7),
+    Color(0xFF0F9D6B),
   ];
 
   static const _mon = [
@@ -91,16 +100,22 @@ class _ChatsScreenState extends State<ChatsScreen> {
 
   static String _stamp(DateTime? t) {
     if (t == null) return '';
+
     final n = DateTime.now();
-    final sameDay = t.year == n.year && t.month == n.month && t.day == n.day;
+    final sameDay =
+        t.year == n.year && t.month == n.month && t.day == n.day;
+
     if (sameDay) {
       final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
       return '$h:${t.minute.toString().padLeft(2, '0')} ${t.hour >= 12 ? 'PM' : 'AM'}';
     }
+
     final y = n.subtract(const Duration(days: 1));
+
     if (t.year == y.year && t.month == y.month && t.day == y.day) {
       return 'Yesterday';
     }
+
     return '${_mon[t.month - 1]} ${t.day}';
   }
 
@@ -116,69 +131,76 @@ class _ChatsScreenState extends State<ChatsScreen> {
     if (mounted) setState(() {});
   }
 
-  /// Contacts = the real members of THIS mess (+ the group chat), so a mess
-  /// with only its admin shows just the group, and every new member appears
-  /// here as soon as they join.
+  /// Sync mess chats and external chats.
+  /// External chats are available even when the user has no mess.
   void _sync() {
     final live = LiveMess.instance.state;
-    if (live == null) {
-      _chats = [];
-      return;
-    }
     final rooms = ChatLive.instance.rooms;
-    final me = live.myUid;
+    final me = live?.myUid ?? ChatLive.instance.myUid ?? '';
     final out = <_Chat>[];
+    var i = 0;
 
     String lastOf(ChatRoomInfo? r) {
       if (r == null || r.lastMessage.isEmpty) return 'No messages yet';
       return r.lastSender == me ? 'You: ${r.lastMessage}' : r.lastMessage;
     }
 
-    final g = rooms[live.messId];
-    final n = live.members.length;
-    if (g != null) {
-      out.add(_Chat(
-        id: 'g',
-        roomId: live.messId,
-        type: 'group',
-        names: {for (final m in live.members) m.uid: m.name},
-        name: live.messName.isEmpty ? 'Mess Group' : live.messName,
-        group: _Group.mess,
-        last: lastOf(g),
-        time: _stamp(g?.lastAt),
-        color: const Color(0xFF0A3E52),
-        unread: g?.unread ?? 0,
-        subtitle: '${g.participants.length} of $n ${n == 1 ? 'member' : 'members'}',
-      ));
+    // Mess chats: only when the user belongs to a mess.
+    if (live != null) {
+      final g = rooms[live.messId];
+      final n = live.members.length;
+
+      if (g != null) {
+        out.add(_Chat(
+          id: 'g',
+          roomId: live.messId,
+          type: 'group',
+          names: {for (final m in live.members) m.uid: m.name},
+          name: live.messName.isEmpty ? 'Mess Group' : live.messName,
+          group: _Group.mess,
+          last: lastOf(g),
+          time: _stamp(g.lastAt),
+          color: const Color(0xFF0A3E52),
+          unread: g.unread,
+          subtitle:
+          '${g.participants.length} of $n ${n == 1 ? 'member' : 'members'}',
+        ));
+      }
+
+      for (final m in live.members) {
+        if (m.isMe) continue;
+
+        final id = ChatLive.directId(me, m.uid);
+        final r = rooms[id];
+        final staff = m.isAdmin || m.isManager;
+
+        out.add(_Chat(
+          id: id,
+          roomId: id,
+          type: 'internal',
+          names: {me: live.me?.name ?? 'Me', m.uid: m.name},
+          name: m.name,
+          group: staff ? _Group.admin : _Group.member,
+          role: m.isAdmin
+              ? _Role.admin
+              : (m.isManager ? _Role.manager : _Role.member),
+          last: lastOf(r),
+          time: _stamp(r?.lastAt),
+          color: _palette[(i++) % _palette.length],
+          unread: r?.unread ?? 0,
+        ));
+      }
     }
 
-    var i = 0;
-    for (final m in live.members) {
-      if (m.isMe) continue;
-      final id = ChatLive.directId(me, m.uid);
-      final r = rooms[id];
-      final staff = m.isAdmin || m.isManager;
-      out.add(_Chat(
-        id: id,
-        roomId: id,
-        type: 'internal',
-        names: {me: live.me?.name ?? 'Me', m.uid: m.name},
-        name: m.name,
-        group: staff ? _Group.admin : _Group.member,
-        role: m.isAdmin
-            ? _Role.admin
-            : (m.isManager ? _Role.manager : _Role.member),
-        last: lastOf(r),
-        time: _stamp(r?.lastAt),
-        color: _palette[(i++) % _palette.length],
-        unread: r?.unread ?? 0,
-      ));
-    }
-
-    // people from "Find a mess" (external chats)
+    // External chats: available with or without a mess.
     for (final r in rooms.values) {
       if (r.type != 'external') continue;
-      final other = r.participants.firstWhere((p) => p != me, orElse: () => '');
+
+      final other = r.participants.firstWhere(
+            (p) => p != me,
+        orElse: () => '',
+      );
+
       out.add(_Chat(
         id: r.id,
         roomId: r.id,
@@ -192,6 +214,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
         unread: r.unread,
       ));
     }
+
     _chats = out;
   }
 
@@ -205,6 +228,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
 
   List<_Chat> _of(_Group g) {
     final q = _query.trim().toLowerCase();
+
     return _chats
         .where((c) => c.group == g)
         .where((c) =>
@@ -217,12 +241,17 @@ class _ChatsScreenState extends State<ChatsScreen> {
   Future<void> _open(_Chat chat) async {
     ChatLive.instance.markRead(chat.roomId);
     FocusScope.of(context).unfocus();
+
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => _ConversationScreen(chat: chat, onNav: _onNav),
+        builder: (_) => _ConversationScreen(
+          chat: chat,
+          onNav: _onNav,
+        ),
       ),
     );
-    if (mounted) setState(() {}); // pick up the new last message
+
+    if (mounted) setState(() {});
   }
 
   void _onNav(int index) {
@@ -238,7 +267,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
           MaterialPageRoute(builder: (_) => const RequestsScreen()),
         );
       case 3:
-        break; // already here
+        break;
       case 4:
         Navigator.of(context).pushReplacement(
           MaterialPageRoute(builder: (_) => const BazarScreen()),
@@ -253,10 +282,13 @@ class _ChatsScreenState extends State<ChatsScreen> {
   @override
   Widget build(BuildContext context) {
     _sync();
+
+    final showNav = _hasMess;
     final mess = _of(_Group.mess);
     final admin = _of(_Group.admin);
     final members = _of(_Group.member);
     final contacts = _of(_Group.contact);
+
     final empty =
         mess.isEmpty && admin.isEmpty && members.isEmpty && contacts.isEmpty;
 
@@ -267,13 +299,19 @@ class _ChatsScreenState extends State<ChatsScreen> {
           _Header(
             controller: _searchCtrl,
             onChanged: (v) => setState(() => _query = v),
+            onBack: showNav ? null : () => Navigator.of(context).pop(),
           ),
           Expanded(
             child: empty
-                ? const Center(
+                ? Center(
               child: Text(
-                'No chats found',
-                style: TextStyle(color: MessLifeColors.textSecondary),
+                _hasMess
+                    ? 'No chats found'
+                    : 'No chats yet.\nMessages with a mess admin appear here.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: MessLifeColors.textSecondary,
+                ),
               ),
             )
                 : ListView(
@@ -283,10 +321,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
               children: [
                 if (mess.isNotEmpty) ...[
                   const _SectionLabel('MESS GROUP'),
-                  _CardList(
-                    chats: mess,
-                    onOpen: _open,
-                  ),
+                  _CardList(chats: mess, onOpen: _open),
                 ],
                 if (admin.isNotEmpty) ...[
                   const _SectionLabel('ADMIN & MANAGER'),
@@ -303,7 +338,11 @@ class _ChatsScreenState extends State<ChatsScreen> {
               ],
             ),
           ),
-          DashboardBottomNavigation(selectedIndex: 3, onSelected: _onNav),
+          if (showNav)
+            DashboardBottomNavigation(
+              selectedIndex: 3,
+              onSelected: _onNav,
+            ),
         ],
       ),
     );
@@ -313,10 +352,15 @@ class _ChatsScreenState extends State<ChatsScreen> {
 // ───────── Header ─────────
 
 class _Header extends StatelessWidget {
-  const _Header({required this.controller, required this.onChanged});
+  const _Header({
+    required this.controller,
+    required this.onChanged,
+    this.onBack,
+  });
 
   final TextEditingController controller;
   final ValueChanged<String> onChanged;
+  final VoidCallback? onBack;
 
   @override
   Widget build(BuildContext context) {
@@ -339,13 +383,37 @@ class _Header extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Chats',
-                style: TextStyle(
-                  fontSize: 26,
-                  fontWeight: FontWeight.w800,
-                  color: Colors.white,
-                ),
+              Row(
+                children: [
+                  if (onBack != null) ...[
+                    Material(
+                      color: Colors.white.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: onBack,
+                        child: const SizedBox(
+                          width: 40,
+                          height: 40,
+                          child: Icon(
+                            Icons.arrow_back_rounded,
+                            color: Colors.white,
+                            size: 20,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                  ],
+                  const Text(
+                    'Chats',
+                    style: TextStyle(
+                      fontSize: 26,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 14),
               Container(
@@ -374,15 +442,19 @@ class _Header extends StatelessWidget {
                     suffixIcon: controller.text.isEmpty
                         ? null
                         : IconButton(
-                      icon: const Icon(Icons.close_rounded,
-                          color: Colors.white70, size: 18),
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: Colors.white70,
+                        size: 18,
+                      ),
                       onPressed: () {
                         controller.clear();
                         onChanged('');
                       },
                     ),
                     border: InputBorder.none,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 13),
+                    contentPadding:
+                    const EdgeInsets.symmetric(vertical: 13),
                   ),
                 ),
               ),
@@ -398,6 +470,7 @@ class _Header extends StatelessWidget {
 
 class _SectionLabel extends StatelessWidget {
   const _SectionLabel(this.text);
+
   final String text;
 
   @override
@@ -462,6 +535,7 @@ class _ChatTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = chat;
     final isGroup = c.group == _Group.mess;
+
     return InkWell(
       onTap: onTap,
       child: Padding(
@@ -573,6 +647,7 @@ class _ChatAvatar extends StatelessWidget {
     final isGroup = chat.group == _Group.mess;
     final trimmed = chat.name.trim();
     final letter = trimmed.isEmpty ? '?' : trimmed.characters.first.toUpperCase();
+
     return SizedBox(
       width: size,
       height: size,
@@ -589,8 +664,11 @@ class _ChatAvatar extends StatelessWidget {
               borderRadius: isGroup ? BorderRadius.circular(16) : null,
             ),
             child: isGroup
-                ? Icon(Icons.groups_2_outlined,
-                color: Colors.white, size: size * 0.5)
+                ? Icon(
+              Icons.groups_2_outlined,
+              color: Colors.white,
+              size: size * 0.5,
+            )
                 : Text(
               letter,
               style: TextStyle(
@@ -622,6 +700,7 @@ class _ChatAvatar extends StatelessWidget {
 
 class _RoleTag extends StatelessWidget {
   const _RoleTag({required this.role});
+
   final _Role role;
 
   @override
@@ -650,6 +729,7 @@ class _RoleTag extends StatelessWidget {
       const Color(0xFF6B3FA0),
       ),
     };
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
       decoration: BoxDecoration(
@@ -679,8 +759,9 @@ class _RoleTag extends StatelessWidget {
 
 class _ConversationScreen extends StatefulWidget {
   const _ConversationScreen({required this.chat, required this.onNav});
+
   final _Chat chat;
-  final ValueChanged<int> onNav; // bottom-bar handler of the chat list
+  final ValueChanged<int> onNav;
 
   @override
   State<_ConversationScreen> createState() => _ConversationState();
@@ -695,6 +776,7 @@ class _ConversationState extends State<_ConversationScreen> {
 
   static String _fmt(DateTime? t) {
     if (t == null) return '';
+
     final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
     return '$h:${t.minute.toString().padLeft(2, '0')} ${t.hour >= 12 ? 'PM' : 'AM'}';
   }
@@ -702,11 +784,17 @@ class _ConversationState extends State<_ConversationScreen> {
   @override
   void initState() {
     super.initState();
-    _input.addListener(() => setState(() {})); // tint the send icon
-    final me = LiveMess.instance.state?.myUid ?? '';
+
+    _input.addListener(() => setState(() {}));
+
+    final me =
+        LiveMess.instance.state?.myUid ?? ChatLive.instance.myUid ?? '';
+
     final chat = widget.chat;
+
     _sub = ChatLive.instance.messages(chat.roomId).listen((list) {
       if (!mounted) return;
+
       setState(() {
         _messages = [
           for (final m in list)
@@ -720,6 +808,7 @@ class _ConversationState extends State<_ConversationScreen> {
             ),
         ];
       });
+
       ChatLive.instance.markRead(chat.roomId);
       WidgetsBinding.instance.addPostFrameCallback((_) => _toBottom());
     }, onError: (Object e) => debugPrint('messages: $e'));
@@ -735,7 +824,9 @@ class _ConversationState extends State<_ConversationScreen> {
 
   void _toBottom({bool jump = false}) {
     if (!_scroll.hasClients) return;
+
     final end = _scroll.position.maxScrollExtent;
+
     if (jump) {
       _scroll.jumpTo(end);
     } else {
@@ -750,8 +841,10 @@ class _ConversationState extends State<_ConversationScreen> {
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty) return;
+
     _input.clear();
     final c = widget.chat;
+
     try {
       await ChatLive.instance.send(
         roomId: c.roomId,
@@ -762,6 +855,7 @@ class _ConversationState extends State<_ConversationScreen> {
       );
     } catch (e) {
       if (!mounted) return;
+
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text("Couldn't send: $e")));
@@ -769,8 +863,8 @@ class _ConversationState extends State<_ConversationScreen> {
   }
 
   void _go(int index) {
-    Navigator.of(context).pop(); // leave the conversation
-    if (index != 3) widget.onNav(index); // then act on the chat list
+    Navigator.of(context).pop();
+    if (index != 3) widget.onNav(index);
   }
 
   @override
@@ -960,9 +1054,12 @@ class _ConversationState extends State<_ConversationScreen> {
             ),
           ),
 
-          // ── Bottom bar (hidden while typing so the keyboard has room) ──
-          if (!keyboardOpen)
-            DashboardBottomNavigation(selectedIndex: 3, onSelected: _go),
+          // Bottom navigation: only for mess users.
+          if (!keyboardOpen && LiveMess.instance.state != null)
+            DashboardBottomNavigation(
+              selectedIndex: 3,
+              onSelected: _go,
+            ),
         ],
       ),
     );
@@ -971,11 +1068,13 @@ class _ConversationState extends State<_ConversationScreen> {
 
 class _Bubble extends StatelessWidget {
   const _Bubble({required this.msg});
+
   final _Msg msg;
 
   @override
   Widget build(BuildContext context) {
     final mine = msg.mine;
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Column(

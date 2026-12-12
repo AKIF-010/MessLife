@@ -14,7 +14,7 @@ import 'package:messlife/screens/verify_email_screen.dart';
 import 'package:messlife/services/auth_flow.dart';
 import 'package:messlife/services/auth_service.dart';
 import 'package:messlife/splash/messlife_splash.dart';
-
+import 'package:messlife/widgets/busy_overlay.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const MessLifeApp());
@@ -135,6 +135,7 @@ class _MessLifeAppState extends State<MessLifeApp> {
       child: MaterialApp(
         title: 'MessLife',
         navigatorKey: AuthFlow.navKey,
+        builder: (context, child) => BusyHost(child: child ?? const SizedBox()),
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
           useMaterial3: true,
