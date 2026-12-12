@@ -1,7 +1,11 @@
 // File: lib/screens/admin_panel_screen.dart
+import 'dart:async';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/auth_service.dart';
 import 'bazar_screen.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
@@ -9,9 +13,14 @@ import 'dashboard_screen.dart';
 import 'monthly_report_screen.dart';
 import 'requests_screen.dart';
 
+
 // ───────── Helpers ─────────
 
 const _bnDigits = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+const _monthsBn = [
+  'জানুয়ারি', 'ফেব্রুয়ারি', 'মার্চ', 'এপ্রিল', 'মে', 'জুন',
+  'জুলাই', 'আগস্ট', 'সেপ্টেম্বর', 'অক্টোবর', 'নভেম্বর', 'ডিসেম্বর',
+];
 
 String _bn(Object v) => v.toString().split('').map((c) {
   final d = int.tryParse(c);
@@ -47,6 +56,10 @@ String _initial(String name) {
   return t.isEmpty ? '?' : t.characters.first.toUpperCase();
 }
 
+double _n(dynamic v) => v is num ? v.toDouble() : 0.0;
+double _roundMoney(double v) => (v * 100).round() / 100;
+String _nowIso() => DateTime.now().toUtc().toIso8601String();
+
 const _pastel = <String, (Color, Color)>{
   'Akif': (Color(0xFFE3E8E6), Color(0xFF2F4A46)),
   'Rakib': (Color(0xFFD2F0EE), Color(0xFF127A78)),
@@ -71,38 +84,39 @@ const _pastelFallback = <(Color, Color)>[
 
 // ───────── Model ─────────
 
-const double _mealRate = 56.12;
-const int _bazarTotal = 10740;
-const _monthTitleBn = 'আগস্ট ২০২৬';
+typedef _Doc = QueryDocumentSnapshot<Map<String, dynamic>>;
 
 class _Member {
-  _Member(
-      this.name,
-      this.role,
-      this.meals,
-      this.rent,
-      this.paid, {
-        this.util = 390,
-        this.rentPaid = true,
-        this.utilPaid = true,
-      });
+  const _Member({
+    required this.uid,
+    required this.name,
+    required this.role,
+    required this.meals,
+    required this.mealCost,
+    required this.rent,
+    required this.util,
+    required this.paid,
+    required this.rentPaid,
+    required this.utilPaid,
+  });
 
+  final String uid;
   final String name;
   final String role;
   final double meals;
-  int rent;
-  int util;
-  int paid;
-  bool rentPaid;
-  bool utilPaid;
+  final int mealCost;
+  final int rent;
+  final int util;
+  final int paid;
+  final bool rentPaid;
+  final bool utilPaid;
 
-  int get mealCost => (meals * _mealRate).round();
   int get total => mealCost + rent + util;
   int get balance => paid - total;
 }
 
 class _Deposit {
-  _Deposit(this.name, this.note, this.date, this.amount);
+  const _Deposit(this.name, this.note, this.date, this.amount);
   final String name;
   final String note;
   final DateTime date;
@@ -110,20 +124,32 @@ class _Deposit {
 }
 
 class _Due {
-  _Due({
+  const _Due({
     required this.id,
     required this.name,
     required this.desc,
     required this.month,
     required this.amount,
-    this.resolved = false,
+    required this.status,
+    required this.createdAt,
   });
-  final int id;
+  final String id;
   final String name;
   final String desc;
   final String month;
   final int amount;
-  bool resolved;
+  final String status; // open | resolved | waived
+  final String createdAt;
+
+  bool get isOpen => status == 'open';
+}
+
+class _DueInput {
+  const _DueInput(this.uid, this.name, this.desc, this.amount);
+  final String uid;
+  final String name;
+  final String desc;
+  final int amount;
 }
 
 // ───────── Screen ─────────
@@ -136,92 +162,408 @@ class AdminPanelScreen extends StatefulWidget {
 }
 
 class _AdminPanelScreenState extends State<AdminPanelScreen> {
+  static const _billId = 'main';
+
+  final _db = FirebaseFirestore.instance;
+  final _utilCtrl = TextEditingController();
+  late final DateTime _now = DateTime.now();
+
   int _tab = 0; // 0 Balance, 1 Dues, 2 Month End
-  bool _closed = false;
-  bool _utilPublished = true;
-  final _utilCtrl = TextEditingController(text: '390');
-  int _nextDueId = 4;
+  bool _utilEdited = false;
 
-  // Sample data until the admin data is stored in Firestore.
-  final List<_Member> _members = [
-    _Member('Akif Hossain', 'Student', 33.5, 2500, 4500),
-    _Member('Rakib Hasan', 'Software Eng.', 28, 2500, 5000),
-    _Member('Solikath Islam', 'Student', 31.5, 2800, 0,
-        rentPaid: false, utilPaid: false),
-    _Member('Sourov Ahmed', 'Freelancer', 25, 2500, 4000),
-    _Member('Saiful Alam', 'Job Holder', 30, 2800, 5500),
-    _Member('Mushfiq Ullah', 'Student', 27, 2500, 3000,
-        rentPaid: false, utilPaid: false),
-    _Member('Maruf Hossain', 'Job Holder', 16.5, 2800, 5000),
-  ];
+  String? _uid;
+  String? _messId;
+  bool _loading = true;
+  bool _isManager = false;
+  bool _isAdmin = false;
+  bool _monthSubbed = false;
+  Object? _error;
 
-  final List<_Deposit> _deposits = [
-    _Deposit('Akif', 'মাসিক জমা', DateTime(2026, 8, 1), 4500),
-    _Deposit('Rakib', 'Cash', DateTime(2026, 8, 2), 5000),
-    _Deposit('Sourov', 'Cash', DateTime(2026, 8, 3), 4000),
-    _Deposit('Saiful', 'bKash', DateTime(2026, 8, 3), 5500),
-    _Deposit('Mushfiq', 'Partial', DateTime(2026, 8, 5), 3000),
-    _Deposit('Maruf', 'Cash', DateTime(2026, 8, 4), 5000),
-  ];
+  bool _monthExists = false;
+  Map<String, dynamic> _monthData = {};
+  Map<String, dynamic>? _bill;
+  List<_Doc> _memberDocs = [];
+  List<_Doc> _mealDocs = [];
+  List<_Doc> _payDocs = [];
+  List<_Doc> _dueDocs = [];
+  List<_Doc> _pendingExpenseDocs = [];
 
-  final List<_Due> _dues = [
-    _Due(
-      id: 1,
-      name: 'Solikath',
-      desc: 'July seat rent বকেয়া',
-      month: 'July 2026',
-      amount: 2500,
-    ),
-    _Due(
-      id: 2,
-      name: 'Mushfiq',
-      desc: 'July utility বকেয়া',
-      month: 'July 2026',
-      amount: 714,
-    ),
-    _Due(
-      id: 3,
-      name: 'Solikath',
-      desc: 'August deposit দেননি',
-      month: 'Aug 2026',
-      amount: 5000,
-    ),
-  ];
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _membersSub;
+  final List<StreamSubscription<dynamic>> _monthSubs = [];
+
+  String get _monthKey =>
+      '${_now.month.toString().padLeft(2, '0')}_${_now.year}';
+  String get _monthLabel => '${_monthsShort[_now.month - 1]} ${_now.year}';
+  String get _monthTitleBn =>
+      '${_monthsBn[_now.month - 1]} ${_bn(_now.year)}';
+
+  DocumentReference<Map<String, dynamic>> get _messRef =>
+      _db.collection('messes').doc(_messId);
+  DocumentReference<Map<String, dynamic>> get _monthRef =>
+      _messRef.collection('months').doc(_monthKey);
+
+  @override
+  void initState() {
+    super.initState();
+    _uid = AuthService.instance.currentUser?.uid;
+    if (_uid == null) {
+      _loading = false;
+    } else {
+      _listenUser();
+    }
+  }
 
   @override
   void dispose() {
     _utilCtrl.dispose();
+    _userSub?.cancel();
+    _membersSub?.cancel();
+    _cancelMonthSubs();
     super.dispose();
   }
 
-  // ── derived ──
+  // ───── listeners ─────
 
+  void _fail(Object e) {
+    if (!mounted) return;
+    setState(() {
+      _error = e;
+      _loading = false;
+    });
+  }
+
+  void _refresh() {
+    if (!mounted) return;
+    if (!_utilEdited && _perHead > 0) {
+      final t = '$_perHead';
+      if (_utilCtrl.text != t) _utilCtrl.text = t;
+    }
+    setState(() {
+      _loading = false;
+      _error = null;
+    });
+  }
+
+  void _listenUser() {
+    _userSub = _db.collection('users').doc(_uid).snapshots().listen((s) {
+      final id = s.data()?['current_mess_id'] as String?;
+      if (id != _messId) {
+        _messId = id;
+        _listenMess();
+      } else if (_loading && id == null) {
+        setState(() => _loading = false);
+      }
+    }, onError: _fail);
+  }
+
+  void _cancelMonthSubs() {
+    for (final s in _monthSubs) {
+      s.cancel();
+    }
+    _monthSubs.clear();
+    _monthSubbed = false;
+  }
+
+  void _listenMess() {
+    _membersSub?.cancel();
+    _membersSub = null;
+    _cancelMonthSubs();
+    _memberDocs = [];
+    _mealDocs = [];
+    _payDocs = [];
+    _dueDocs = [];
+    _pendingExpenseDocs = [];
+    _monthData = {};
+    _monthExists = false;
+    _bill = null;
+    _isManager = false;
+    _isAdmin = false;
+    _error = null;
+
+    if (_messId == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    if (mounted) setState(() => _loading = true);
+
+    _membersSub = _messRef.collection('members').snapshots().listen((s) {
+      _memberDocs = s.docs;
+      Map<String, dynamic>? mine;
+      for (final d in s.docs) {
+        if (d.id == _uid) mine = d.data();
+      }
+      final active = mine != null &&
+          mine['is_active'] == true &&
+          (mine['status'] == null || mine['status'] == 'active');
+      _isAdmin = active && mine['role'] == 'admin';
+      _isManager = active && (_isAdmin || mine['is_manager'] == true);
+
+      // Only managers may read payments / dues / pending expenses.
+      if (_isManager && !_monthSubbed) {
+        _listenMonth();
+      } else if (!_isManager && _monthSubbed) {
+        _cancelMonthSubs();
+      }
+      _refresh();
+    }, onError: _fail);
+  }
+
+  void _listenMonth() {
+    _monthSubbed = true;
+
+    _monthSubs.add(_monthRef.snapshots().listen((s) {
+      _monthExists = s.exists;
+      _monthData = s.data() ?? {};
+      _refresh();
+    }, onError: _fail));
+
+    _monthSubs.add(_monthRef.collection('meals').snapshots().listen((s) {
+      _mealDocs = s.docs;
+      _refresh();
+    }, onError: _fail));
+
+    _monthSubs.add(_monthRef.collection('payments').snapshots().listen((s) {
+      _payDocs = s.docs;
+      _refresh();
+    }, onError: _fail));
+
+    _monthSubs.add(_monthRef
+        .collection('utility_bills')
+        .doc(_billId)
+        .snapshots()
+        .listen((s) {
+      _bill = s.data();
+      _refresh();
+    }, onError: _fail));
+
+    _monthSubs.add(_monthRef.collection('dues').snapshots().listen((s) {
+      _dueDocs = s.docs;
+      _refresh();
+    }, onError: _fail));
+
+    _monthSubs.add(_monthRef
+        .collection('expenses')
+        .where('status', isEqualTo: 'pending')
+        .snapshots()
+        .listen((s) {
+      _pendingExpenseDocs = s.docs;
+      _refresh();
+    }, onError: _fail));
+  }
+
+  // ───── derived data ─────
+
+  bool get _closed =>
+      _monthData['status'] == 'locked' || _monthData['is_closed'] == true;
+
+  Map<String, double> get _mealsByUid {
+    final out = <String, double>{};
+    for (final d in _mealDocs) {
+      final mm = d.data()['member_meals'];
+      if (mm is! Map) continue;
+      mm.forEach((uid, v) {
+        if (v is Map) out[uid as String] = (out[uid] ?? 0) + _n(v['total']);
+      });
+    }
+    return out;
+  }
+
+  Map<String, double> get _paidByUid {
+    final out = <String, double>{};
+    for (final d in _payDocs) {
+      final p = d.data();
+      if (p['is_voided'] == true) continue;
+      final id = p['member_id'] as String?;
+      if (id == null) continue;
+      final amt = _n(p['amount']);
+      out[id] = (out[id] ?? 0) + (p['payment_type'] == 'refund' ? -amt : amt);
+    }
+    return out;
+  }
+
+  double get _bazarTotal => _n(_monthData['total_bazar_cost']);
+
+  double get _totalMeals {
+    final live = _mealsByUid.values.fold<double>(0, (a, b) => a + b);
+    return live > 0 ? live : _n(_monthData['total_mess_meals']);
+  }
+
+  double get _mealRate {
+    final cached = _n(_monthData['meal_rate']);
+    if (cached > 0) return cached;
+    final m = _totalMeals;
+    return m > 0 ? _roundMoney(_bazarTotal / m) : 0;
+  }
+
+  int get _utilTotal {
+    final raw = _bill?['items'];
+    if (raw is! List) return 0;
+    var sum = 0;
+    for (final e in raw) {
+      if (e is Map) sum += _n(e['amount']).round();
+    }
+    return sum;
+  }
+
+  int get _headCount => _activeMemberDocs.length;
+  int get _perHead =>
+      _headCount == 0 ? 0 : (_utilTotal / _headCount).round();
+  bool get _utilPublished => _bill?['status'] == 'published';
+
+  List<_Doc> get _activeMemberDocs => _memberDocs.where((d) {
+    final m = d.data();
+    if (m['is_active'] != true) return false;
+    final st = m['status'];
+    return st == null || st == 'active';
+  }).toList();
+
+  Map<dynamic, dynamic> _flag(String field, String uid) {
+    final m = _monthData[field];
+    if (m is Map) {
+      final v = m[uid];
+      if (v is Map) return v;
+    }
+    return const {};
+  }
+
+  List<_Member> get _members {
+    final meals = _mealsByUid;
+    final paid = _paidByUid;
+    final rate = _mealRate;
+    final per = _perHead;
+    final list = <_Member>[];
+    for (final d in _activeMemberDocs) {
+      final m = d.data();
+      final uid = d.id;
+      final mealCount = meals[uid] ?? 0;
+      final role = m['role'] == 'admin'
+          ? 'Admin'
+          : (m['is_manager'] == true ? 'Manager' : 'Member');
+      list.add(_Member(
+        uid: uid,
+        name: ((m['name'] as String?) ?? '').trim(),
+        role: role,
+        meals: mealCount,
+        mealCost: (mealCount * rate).round(),
+        rent: _n(m['seat_rent']).round(),
+        util: per,
+        paid: (paid[uid] ?? 0).round(),
+        rentPaid: _flag('rent_member_status', uid)['paid'] == true,
+        utilPaid: _flag('utility_member_paid', uid)['paid'] == true,
+      ));
+    }
+    list.sort((a, b) {
+      final ar = a.role == 'Admin' ? 0 : 1;
+      final br = b.role == 'Admin' ? 0 : 1;
+      if (ar != br) return ar.compareTo(br);
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return list;
+  }
+
+  static String _methodLabel(String? m) => switch (m) {
+    'bkash' => 'bKash',
+    'nagad' => 'Nagad',
+    'rocket' => 'Rocket',
+    'bank' => 'Bank',
+    'other' => 'Other',
+    _ => 'Cash',
+  };
+
+  List<_Deposit> get _deposits {
+    final docs = _payDocs.where((d) => d.data()['is_voided'] != true).toList()
+      ..sort((a, b) => ((b.data()['timestamp'] as String?) ?? '')
+          .compareTo((a.data()['timestamp'] as String?) ?? ''));
+    return [
+      for (final d in docs.take(8))
+        _Deposit(
+          _first((d.data()['member_name'] as String?) ?? ''),
+          d.data()['payment_type'] == 'partial'
+              ? 'Partial'
+              : _methodLabel(d.data()['method'] as String?),
+          DateTime.tryParse((d.data()['timestamp'] as String?) ?? '')
+              ?.toLocal() ??
+              DateTime.now(),
+          (d.data()['payment_type'] == 'refund' ? -1 : 1) *
+              _n(d.data()['amount']).round(),
+        ),
+    ];
+  }
+
+  List<_Due> get _dues {
+    final out = [
+      for (final d in _dueDocs)
+        _Due(
+          id: d.id,
+          name: _first((d.data()['member_name'] as String?) ?? ''),
+          desc: (d.data()['desc'] as String?) ?? '',
+          month: _monthLabel,
+          amount: _n(d.data()['amount']).round(),
+          status: (d.data()['status'] as String?) ?? 'open',
+          createdAt: (d.data()['created_at'] as String?) ?? '',
+        ),
+    ];
+    out.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return out;
+  }
+
+  List<_Due> get _activeDues => _dues.where((d) => d.isOpen).toList();
+  List<_Due> get _resolvedDues => _dues.where((d) => !d.isOpen).toList();
+  int get _activeDueTotal => _activeDues.fold(0, (s, d) => s + d.amount);
+
+  int get _rentTotal => _members.fold(0, (s, m) => s + m.rent);
   int get _rentCollected =>
       _members.where((m) => m.rentPaid).fold(0, (s, m) => s + m.rent);
-  int get _rentTotal => _members.fold(0, (s, m) => s + m.rent);
-  int get _utilTotal => _members.fold(0, (s, m) => s + m.util);
   int get _depositTotal => _members.fold(0, (s, m) => s + m.paid);
   int get _rentPaidCount => _members.where((m) => m.rentPaid).length;
   int get _utilPaidCount => _members.where((m) => m.utilPaid).length;
   int get _overdueCount => _members.where((m) => m.balance < 0).length;
 
-  List<_Due> get _activeDues => _dues.where((d) => !d.resolved).toList();
-  List<_Due> get _resolvedDues => _dues.where((d) => d.resolved).toList();
-  int get _activeDueTotal => _activeDues.fold(0, (s, d) => s + d.amount);
-
-  // ── actions ──
+  // ───── actions ─────
 
   void _snack(String text) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(text)));
   }
 
-  /// Returns false (and tells the admin) when the month is already closed.
+  Future<bool> _run(Future<void> Function() fn) async {
+    try {
+      await fn();
+      return true;
+    } on FirebaseException catch (e) {
+      _snack(e.code == 'permission-denied'
+          ? 'Not allowed (month may be closed, or admin approval needed).'
+          : (e.message ?? 'Something went wrong'));
+    } catch (_) {
+      _snack('Something went wrong');
+    }
+    return false;
+  }
+
+  /// Security Rules read the month document, so it must exist first.
+  Future<void> _ensureMonth() async {
+    if (_monthExists) return;
+    await _monthRef.set({
+      'month_key': _monthKey,
+      'status': 'open',
+      'is_closed': false,
+    }, SetOptions(merge: true));
+  }
+
   bool _editable() {
     if (!_closed) return true;
     _snack('এই মাস বন্ধ — data locked');
     return false;
+  }
+
+  String get _myName {
+    for (final d in _memberDocs) {
+      if (d.id == _uid) return ((d.data()['name'] as String?) ?? '').trim();
+    }
+    return '';
   }
 
   Future<void> _applyUtility() async {
@@ -232,14 +574,17 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       return;
     }
     FocusScope.of(context).unfocus();
+    final members = _activeMemberDocs;
+    final n = members.length;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Apply to all members?'),
         content: Text(
-          '${_taka(amount)} × ${_members.length} members = '
-              '${_taka(amount * _members.length)}\n\n'
-              'Every member\'s balance is updated and the utility bill is marked unpaid.',
+          '${_taka(amount)} × $n members = ${_taka(amount * n)}\n\n'
+              "Every member's balance is updated, the utility bill is "
+              'published and marked unpaid. Existing utility categories are '
+              'replaced by this single amount.',
         ),
         actions: [
           TextButton(
@@ -254,24 +599,87 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       ),
     );
     if (ok != true) return;
-    setState(() {
-      for (final m in _members) {
-        m.util = amount;
-        m.utilPaid = false;
-      }
-      _utilPublished = true;
+
+    final done = await _run(() async {
+      await _ensureMonth();
+      final total = _roundMoney((amount * n).toDouble());
+      final now = _nowIso();
+      final batch = _db.batch();
+
+      batch.set(
+        _monthRef.collection('utility_bills').doc(_billId),
+        {
+          'title': '$_monthLabel utility',
+          'items': [
+            {
+              'label': 'Utility',
+              'amount': total,
+              'sort_order': 0.0,
+            },
+          ],
+          'total_amount': total,
+          'allocation_method': 'equal_per_active_member',
+          'per_member_amount': amount.toDouble(),
+          'status': 'published',
+          'published_at': now,
+          'published_by': _uid,
+          'updated_at': now,
+          if (_bill == null) 'created_at': now,
+        },
+        SetOptions(merge: true),
+      );
+
+      batch.set(
+        _monthRef,
+        {
+          'utility_published': true,
+          'total_utility_cost': total,
+          'utility_member_paid': {
+            for (final d in members) d.id: {'paid': false, 'paid_date': null},
+          },
+        },
+        SetOptions(merge: true),
+      );
+
+      await batch.commit();
     });
-    _snack('Utility ${_taka(amount)} সবার জন্য প্রয়োগ হয়েছে');
+    if (done) {
+      _utilEdited = false;
+      _snack('Utility ${_taka(amount)} সবার জন্য প্রয়োগ হয়েছে');
+    }
   }
 
-  void _toggleRent(_Member m) {
+  Future<void> _toggleRent(_Member m) async {
     if (!_editable()) return;
-    setState(() => m.rentPaid = !m.rentPaid);
+    await _run(() async {
+      await _ensureMonth();
+      final paid = !m.rentPaid;
+      await _monthRef.set({
+        'rent_member_status': {
+          m.uid: {
+            'paid': paid,
+            'paid_date': paid ? _nowIso() : null,
+            'rent_amount': m.rent.toDouble(),
+          },
+        },
+      }, SetOptions(merge: true));
+    });
   }
 
-  void _toggleUtil(_Member m) {
+  Future<void> _toggleUtil(_Member m) async {
     if (!_editable()) return;
-    setState(() => m.utilPaid = !m.utilPaid);
+    await _run(() async {
+      await _ensureMonth();
+      final paid = !m.utilPaid;
+      await _monthRef.set({
+        'utility_member_paid': {
+          m.uid: {
+            'paid': paid,
+            'paid_date': paid ? _nowIso() : null,
+          },
+        },
+      }, SetOptions(merge: true));
+    });
   }
 
   Future<void> _addDeposit(_Member m) async {
@@ -283,45 +691,82 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       builder: (_) => _DepositSheet(member: m.name),
     );
     if (r == null || !mounted) return;
-    setState(() {
-      m.paid += r.$1;
-      _deposits.insert(
-        0,
-        _Deposit(_first(m.name), r.$2, DateTime.now(), r.$1),
-      );
+
+    final method = switch (r.$2) {
+      'bKash' => 'bkash',
+      'Bank' => 'bank',
+      _ => 'cash',
+    };
+    final ok = await _run(() async {
+      await _ensureMonth();
+      final ref = _monthRef.collection('payments').doc();
+      await ref.set({
+        'payment_id': ref.id,
+        'member_id': m.uid,
+        'member_name': m.name,
+        'amount': r.$1.toDouble(),
+        'payment_type': r.$2 == 'Partial' ? 'partial' : 'full',
+        'method': method,
+        'note': '',
+        'recorded_by_id': _uid,
+        'recorded_by_name': _myName,
+        'timestamp': _nowIso(),
+        'is_voided': false,
+        'schema_version': 1.0,
+      });
     });
-    _snack('${_first(m.name)}: ${_taka(r.$1)} জমা হয়েছে');
+    if (ok) _snack('${_first(m.name)}: ${_taka(r.$1)} জমা হয়েছে');
   }
 
   Future<void> _addDue() async {
     if (!_editable()) return;
-    final d = await showModalBottomSheet<_Due>(
+    final input = await showModalBottomSheet<_DueInput>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => _DueSheet(
-        names: [for (final m in _members) m.name],
-        nextId: _nextDueId,
+        members: [for (final m in _members) (m.uid, m.name)],
       ),
     );
-    if (d == null || !mounted) return;
-    setState(() {
-      _dues.insert(0, d);
-      _nextDueId++;
+    if (input == null || !mounted) return;
+    await _run(() async {
+      await _ensureMonth();
+      final ref = _monthRef.collection('dues').doc();
+      await ref.set({
+        'due_id': ref.id,
+        'member_id': input.uid,
+        'member_name': input.name,
+        'amount': input.amount.toDouble(),
+        'desc': input.desc,
+        'created_at': _nowIso(),
+        'created_by_id': _uid,
+        'created_by_name': _myName,
+        'type': 'due',
+        'status': 'open',
+        'source_type': 'manual',
+        'schema_version': 1.0,
+      });
     });
   }
 
-  void _resolveDue(_Due d) {
+  Future<void> _resolveDue(_Due d) async {
     if (!_editable()) return;
-    setState(() => d.resolved = true);
+    await _run(() async {
+      await _monthRef.collection('dues').doc(d.id).update({
+        'status': 'resolved',
+        'resolved_at': _nowIso(),
+        'resolved_by': _uid,
+      });
+    });
   }
 
-  Future<void> _deleteDue(_Due d) async {
+  /// Dues can never be deleted (Security Rules). The admin can waive them.
+  Future<void> _waiveDue(_Due d) async {
     if (!_editable()) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('বকেয়া মুছবে?'),
+        title: const Text('বকেয়া মওকুফ করবে?'),
         content: Text('${d.name} — ${d.desc} (${_taka(d.amount)})'),
         actions: [
           TextButton(
@@ -331,28 +776,37 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: TextButton.styleFrom(foregroundColor: MessLifeColors.danger),
-            child: const Text('Delete'),
+            child: const Text('Waive'),
           ),
         ],
       ),
     );
-    if (ok == true && mounted) setState(() => _dues.remove(d));
+    if (ok != true || !mounted) return;
+    await _run(() async {
+      await _monthRef.collection('dues').doc(d.id).update({
+        'status': 'waived',
+        'waived_by': _uid,
+        'waive_reason': 'Waived by admin',
+        'resolved_at': _nowIso(),
+        'resolved_by': _uid,
+      });
+    });
   }
 
   MonthReportData _buildReport() => MonthReportData(
-    year: 2026,
-    month: 8,
-    bazar: _bazarTotal,
-    totalMeals: _members.fold(0.0, (s, m) => s + m.meals),
+    year: _now.year,
+    month: _now.month,
+    bazar: _bazarTotal.round(),
+    totalMeals: _totalMeals,
     mealRate: _mealRate,
-    isLive: false,
+    isLive: !_closed,
     members: [
       for (final m in _members)
         ReportMember(
           fullName: m.name,
           meals: m.meals,
           paid: m.paid,
-          isYou: false,
+          isYou: m.uid == _uid,
         ),
     ],
   );
@@ -370,11 +824,13 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       _openReport();
       return;
     }
+    final n = _members.length;
     final pending = <String>[
-      if (_rentPaidCount < _members.length)
-        'Rent collected (${_rentPaidCount}/${_members.length})',
-      if (_utilPaidCount < _members.length)
-        'Utility paid (${_utilPaidCount}/${_members.length})',
+      if (_pendingExpenseDocs.isNotEmpty)
+        'Pending bazar entries (${_pendingExpenseDocs.length})',
+      if (!_utilPublished) 'Utility not published',
+      if (_rentPaidCount < n) 'Rent collected ($_rentPaidCount/$n)',
+      if (_utilPaidCount < n) 'Utility paid ($_utilPaidCount/$n)',
       if (_overdueCount > 0) 'Pending deposits ($_overdueCount)',
     ];
     final ok = await showDialog<bool>(
@@ -401,8 +857,32 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       ),
     );
     if (ok != true || !mounted) return;
-    setState(() => _closed = true);
-    _openReport();
+
+    final done = await _run(() async {
+      await _ensureMonth();
+      final checklist = {
+        'bazar_complete': _pendingExpenseDocs.isEmpty,
+        'meals_finalized': true,
+        'rent_processed': _rentPaidCount == n,
+        'utility_published': _utilPublished,
+        'no_pending_approvals': _pendingExpenseDocs.isEmpty,
+      };
+      if (_monthData['status'] != 'closing') {
+        await _monthRef.update({
+          'status': 'closing',
+          'is_closed': false,
+          'close_checklist': checklist,
+        });
+      }
+      await _monthRef.update({
+        'status': 'locked',
+        'is_closed': true,
+        'closed_at': _nowIso(),
+        'closed_by_id': _uid,
+        'close_checklist': checklist,
+      });
+    });
+    if (done && mounted) _openReport();
   }
 
   void _onNav(int index) {
@@ -427,26 +907,84 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
     }
   }
 
+  // ───── build ─────
+
+  Widget _stateMessage(String text, IconData icon) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 34, color: MessLifeColors.primary),
+            const SizedBox(height: 12),
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: MessLifeColors.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _body() {
+    if (_loading) {
+      return const Center(
+        child: CircularProgressIndicator(color: MessLifeColors.primary),
+      );
+    }
+    if (_error != null) {
+      return _stateMessage(
+        "Couldn't load admin data.",
+        Icons.cloud_off_rounded,
+      );
+    }
+    if (_messId == null) {
+      return _stateMessage("You're not in a mess yet.", Icons.home_work_outlined);
+    }
+    if (!_isManager) {
+      return _stateMessage(
+        'Only the admin or a manager can open this panel.',
+        Icons.lock_outline_rounded,
+      );
+    }
+    return switch (_tab) {
+      0 => _balanceTab(),
+      1 => _duesTab(),
+      _ => _monthEndTab(),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: MessLifeColors.background,
-      body: Column(
-        children: [
-          _Header(
-            tab: _tab,
-            duesCount: _activeDues.length,
-            onTab: (i) => setState(() => _tab = i),
+    return Theme(
+      data: buildMessLifeTheme(),
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: const SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: Brightness.light,
+          statusBarBrightness: Brightness.dark,
+        ),
+        child: Scaffold(
+          backgroundColor: MessLifeColors.background,
+          body: Column(
+            children: [
+              _Header(
+                tab: _tab,
+                duesCount: _activeDues.length,
+                onTab: (i) => setState(() => _tab = i),
+              ),
+              Expanded(child: _body()),
+              DashboardBottomNavigation(selectedIndex: 0, onSelected: _onNav),
+            ],
           ),
-          Expanded(
-            child: switch (_tab) {
-              0 => _balanceTab(),
-              1 => _duesTab(),
-              _ => _monthEndTab(),
-            },
-          ),
-          DashboardBottomNavigation(selectedIndex: 0, onSelected: _onNav),
-        ],
+        ),
       ),
     );
   }
@@ -455,7 +993,9 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
 
   Widget _balanceTab() {
     final amount = int.tryParse(_utilCtrl.text.trim()) ?? 0;
-    final n = _members.length;
+    final members = _members;
+    final n = members.length;
+    final deposits = _deposits;
 
     return ListView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -594,7 +1134,9 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                                       FilteringTextInputFormatter.digitsOnly,
                                       LengthLimitingTextInputFormatter(6),
                                     ],
-                                    onChanged: (_) => setState(() {}),
+                                    onChanged: (_) => setState(
+                                          () => _utilEdited = true,
+                                    ),
                                     style: const TextStyle(
                                       fontSize: 17,
                                       fontWeight: FontWeight.w800,
@@ -717,8 +1259,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
             ),
           ),
 
-        const _SectionLabel('সদস্য ব্যালেন্স — $_monthTitleBn'),
-        for (final m in _members)
+        _SectionLabel('সদস্য ব্যালেন্স — $_monthTitleBn'),
+        for (final m in members)
           _MemberCard(
             member: m,
             onRent: () => _toggleRent(m),
@@ -730,12 +1272,23 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
         Container(
           decoration: _cardDecoration(),
           clipBehavior: Clip.antiAlias,
-          child: Column(
+          child: deposits.isEmpty
+              ? const Padding(
+            padding: EdgeInsets.all(20),
+            child: Center(
+              child: Text(
+                'এ মাসে কোনো জমা নেই',
+                style: TextStyle(color: MessLifeColors.textSecondary),
+              ),
+            ),
+          )
+              : Column(
             children: [
-              for (var i = 0; i < _deposits.length; i++) ...[
+              for (var i = 0; i < deposits.length; i++) ...[
                 if (i > 0)
-                  const Divider(height: 1, color: MessLifeColors.paleGreen),
-                _DepositRow(deposit: _deposits[i]),
+                  const Divider(
+                      height: 1, color: MessLifeColors.paleGreen),
+                _DepositRow(deposit: deposits[i]),
               ],
             ],
           ),
@@ -838,16 +1391,12 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           _DueCard(
             due: d,
             onResolve: () => _resolveDue(d),
-            onDelete: () => _deleteDue(d),
+            onWaive: _isAdmin ? () => _waiveDue(d) : null,
           ),
         if (resolved.isNotEmpty) ...[
           _SectionLabel('Resolved (${resolved.length})'),
           for (final d in resolved)
-            _DueCard(
-              due: d,
-              onResolve: null,
-              onDelete: () => _deleteDue(d),
-            ),
+            _DueCard(due: d, onResolve: null, onWaive: null),
         ],
       ],
     );
@@ -857,8 +1406,14 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
 
   Widget _monthEndTab() {
     final n = _members.length;
+    final pendingBazar = _pendingExpenseDocs.length;
     final checks = <(bool, String)>[
-      (true, 'Bazar entries complete'),
+      (
+      pendingBazar == 0,
+      pendingBazar == 0
+          ? 'Bazar entries complete'
+          : 'Bazar entries pending ($pendingBazar)'
+      ),
       (_utilPublished, 'Utility published'),
       (_rentPaidCount == n, 'Rent collected ($_rentPaidCount/$n)'),
       (_utilPaidCount == n, 'Utility paid ($_utilPaidCount/$n)'),
@@ -928,15 +1483,18 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                             : MessLifeColors.danger,
                       ),
                       const SizedBox(width: 12),
-                      Text(
-                        checks[i].$2,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight:
-                          checks[i].$1 ? FontWeight.w700 : FontWeight.w500,
-                          color: checks[i].$1
-                              ? MessLifeColors.textPrimary
-                              : MessLifeColors.danger,
+                      Expanded(
+                        child: Text(
+                          checks[i].$2,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: checks[i].$1
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: checks[i].$1
+                                ? MessLifeColors.textPrimary
+                                : MessLifeColors.danger,
+                          ),
                         ),
                       ),
                     ],
@@ -953,17 +1511,17 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
+              Text(
                 '$_monthTitleBn — সারসংক্ষেপ',
-                style: TextStyle(
+                style: const TextStyle(
                   fontSize: 13.5,
                   fontWeight: FontWeight.w800,
                   color: MessLifeColors.textPrimary,
                 ),
               ),
               const SizedBox(height: 6),
-              _SummaryRow('মোট Bazar', _taka(_bazarTotal)),
-              _SummaryRow('Meal Rate', '৳$_mealRate'),
+              _SummaryRow('মোট Bazar', _taka(_bazarTotal.round())),
+              _SummaryRow('Meal Rate', '৳${_mealRate.toStringAsFixed(2)}'),
               _SummaryRow('Rent (Total)', _taka(_rentTotal)),
               _SummaryRow('Utility', _taka(_utilTotal),
                   color: const Color(0xFF16A870)),
@@ -1008,7 +1566,9 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                 ? '🔒 এই মাস বন্ধ — data locked'
                 : allOk
                 ? 'সব check সম্পূর্ণ ✓'
-                : '⚠ কিছু check পেন্ডিং আছে — তবুও বন্ধ করা যাবে',
+                : _isAdmin
+                ? '⚠ কিছু check পেন্ডিং আছে — তবুও বন্ধ করা যাবে'
+                : '⚠ কিছু check পেন্ডিং — admin ছাড়া বন্ধ করা যাবে না',
             style: const TextStyle(
               fontSize: 12,
               color: MessLifeColors.textSecondary,
@@ -1718,6 +2278,7 @@ class _DepositRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final d = deposit;
+    final negative = d.amount < 0;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
       child: Row(
@@ -1748,11 +2309,11 @@ class _DepositRow extends StatelessWidget {
             ),
           ),
           Text(
-            '+৳${_commas(d.amount)}',
-            style: const TextStyle(
+            '${negative ? '−' : '+'}৳${_commas(d.amount)}',
+            style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w800,
-              color: MessLifeColors.success,
+              color: negative ? MessLifeColors.danger : MessLifeColors.success,
             ),
           ),
         ],
@@ -1767,18 +2328,18 @@ class _DueCard extends StatelessWidget {
   const _DueCard({
     required this.due,
     required this.onResolve,
-    required this.onDelete,
+    required this.onWaive,
   });
 
   final _Due due;
-  final VoidCallback? onResolve; // null = already resolved
-  final VoidCallback onDelete;
+  final VoidCallback? onResolve; // null = already closed
+  final VoidCallback? onWaive; // null = not allowed (not admin / closed)
 
   @override
   Widget build(BuildContext context) {
     final d = due;
-    final resolved = d.resolved;
-    final edge = resolved ? MessLifeColors.success : MessLifeColors.danger;
+    final done = !d.isOpen;
+    final edge = done ? MessLifeColors.success : MessLifeColors.danger;
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
@@ -1824,7 +2385,7 @@ class _DueCard extends StatelessWidget {
                               fontSize: 12.5,
                               color: MessLifeColors.textSecondary,
                               decoration:
-                              resolved ? TextDecoration.lineThrough : null,
+                              done ? TextDecoration.lineThrough : null,
                             ),
                           ),
                           const SizedBox(height: 6),
@@ -1864,7 +2425,7 @@ class _DueCard extends StatelessWidget {
                         Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (onResolve != null)
+                            if (!done && onResolve != null)
                               Material(
                                 color: MessLifeColors.paleGreen,
                                 borderRadius: BorderRadius.circular(8),
@@ -1887,32 +2448,36 @@ class _DueCard extends StatelessWidget {
                                   ),
                                 ),
                               )
-                            else
-                              const Text(
-                                'Resolved ✓',
-                                style: TextStyle(
+                            else if (done)
+                              Text(
+                                d.status == 'waived'
+                                    ? 'Waived ✓'
+                                    : 'Resolved ✓',
+                                style: const TextStyle(
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w800,
                                   color: MessLifeColors.success,
                                 ),
                               ),
-                            const SizedBox(width: 8),
-                            Material(
-                              color: const Color(0xFFEEF2F4),
-                              borderRadius: BorderRadius.circular(8),
-                              child: InkWell(
+                            if (!done && onWaive != null) ...[
+                              const SizedBox(width: 8),
+                              Material(
+                                color: const Color(0xFFEEF2F4),
                                 borderRadius: BorderRadius.circular(8),
-                                onTap: onDelete,
-                                child: const Padding(
-                                  padding: EdgeInsets.all(6),
-                                  child: Icon(
-                                    Icons.delete_outline_rounded,
-                                    size: 17,
-                                    color: MessLifeColors.textSecondary,
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: onWaive,
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(6),
+                                    child: Icon(
+                                      Icons.block_rounded,
+                                      size: 17,
+                                      color: MessLifeColors.textSecondary,
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
+                            ],
                           ],
                         ),
                       ],
@@ -1938,63 +2503,66 @@ class _SheetFrame extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    return Padding(
-      padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
-      child: Container(
-        constraints: BoxConstraints(maxHeight: media.size.height * 0.9),
-        decoration: const BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-        ),
-        child: SafeArea(
-          top: false,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: MessLifeColors.border,
-                      borderRadius: BorderRadius.circular(4),
+    return Theme(
+      data: buildMessLifeTheme(),
+      child: Padding(
+        padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
+        child: Container(
+          constraints: BoxConstraints(maxHeight: media.size.height * 0.9),
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: MessLifeColors.border,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        title,
-                        style: const TextStyle(
-                          fontSize: 19,
-                          fontWeight: FontWeight.w800,
-                          color: MessLifeColors.textPrimary,
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: const TextStyle(
+                            fontSize: 19,
+                            fontWeight: FontWeight.w800,
+                            color: MessLifeColors.textPrimary,
+                          ),
                         ),
                       ),
-                    ),
-                    Material(
-                      color: MessLifeColors.paleGreen,
-                      borderRadius: BorderRadius.circular(12),
-                      child: InkWell(
+                      Material(
+                        color: MessLifeColors.paleGreen,
                         borderRadius: BorderRadius.circular(12),
-                        onTap: () => Navigator.of(context).pop(),
-                        child: const SizedBox(
-                          width: 38,
-                          height: 38,
-                          child: Icon(Icons.close_rounded,
-                              size: 20, color: MessLifeColors.primary),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () => Navigator.of(context).pop(),
+                          child: const SizedBox(
+                            width: 38,
+                            height: 38,
+                            child: Icon(Icons.close_rounded,
+                                size: 20, color: MessLifeColors.primary),
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                child,
-              ],
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  child,
+                ],
+              ),
             ),
           ),
         ),
@@ -2109,8 +2677,9 @@ class _DepositSheetState extends State<_DepositSheet> {
             width: double.infinity,
             height: 52,
             child: ElevatedButton.icon(
-              onPressed:
-              _value > 0 ? () => Navigator.pop(context, (_value, _method)) : null,
+              onPressed: _value > 0
+                  ? () => Navigator.pop(context, (_value, _method))
+                  : null,
               icon: const Icon(Icons.check_rounded),
               label: const Text('জমা করো'),
               style: _primaryButton(),
@@ -2123,31 +2692,28 @@ class _DepositSheetState extends State<_DepositSheet> {
 }
 
 class _DueSheet extends StatefulWidget {
-  const _DueSheet({required this.names, required this.nextId});
-  final List<String> names;
-  final int nextId;
+  const _DueSheet({required this.members});
+  final List<(String, String)> members; // (uid, full name)
 
   @override
   State<_DueSheet> createState() => _DueSheetState();
 }
 
 class _DueSheetState extends State<_DueSheet> {
-  String? _member;
+  String? _uid;
   final _desc = TextEditingController();
   final _amount = TextEditingController();
-  final _month = TextEditingController(text: 'Aug 2026');
 
   @override
   void dispose() {
     _desc.dispose();
     _amount.dispose();
-    _month.dispose();
     super.dispose();
   }
 
   int get _value => int.tryParse(_amount.text.trim()) ?? 0;
   bool get _valid =>
-      _member != null && _desc.text.trim().isNotEmpty && _value > 0;
+      _uid != null && _desc.text.trim().isNotEmpty && _value > 0;
 
   @override
   Widget build(BuildContext context) {
@@ -2162,14 +2728,14 @@ class _DueSheetState extends State<_DueSheet> {
           ),
           const SizedBox(height: 6),
           DropdownButtonFormField<String>(
-            initialValue: _member,
+            initialValue: _uid,
             isExpanded: true,
             decoration: _fieldDecoration('সদস্য বেছে নাও...'),
             items: [
-              for (final n in widget.names)
-                DropdownMenuItem(value: n, child: Text(n)),
+              for (final m in widget.members)
+                DropdownMenuItem(value: m.$1, child: Text(m.$2)),
             ],
-            onChanged: (v) => setState(() => _member = v),
+            onChanged: (v) => setState(() => _uid = v),
           ),
           const SizedBox(height: 14),
           const Text(
@@ -2180,55 +2746,23 @@ class _DueSheetState extends State<_DueSheet> {
           TextField(
             controller: _desc,
             onChanged: (_) => setState(() {}),
-            decoration: _fieldDecoration('যেমন: July seat rent বকেয়া'),
+            decoration: _fieldDecoration('যেমন: seat rent বকেয়া'),
           ),
           const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'পরিমাণ (৳)',
-                      style:
-                      TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 6),
-                    TextField(
-                      controller: _amount,
-                      keyboardType: TextInputType.number,
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly,
-                        LengthLimitingTextInputFormatter(7),
-                      ],
-                      onChanged: (_) => setState(() {}),
-                      decoration: _fieldDecoration('0', prefix: '৳ '),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                flex: 3,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'মাস',
-                      style:
-                      TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 6),
-                    TextField(
-                      controller: _month,
-                      decoration: _fieldDecoration('Aug 2026'),
-                    ),
-                  ],
-                ),
-              ),
+          const Text(
+            'পরিমাণ (৳)',
+            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _amount,
+            keyboardType: TextInputType.number,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(7),
             ],
+            onChanged: (_) => setState(() {}),
+            decoration: _fieldDecoration('0', prefix: '৳ '),
           ),
           const SizedBox(height: 18),
           SizedBox(
@@ -2236,18 +2770,15 @@ class _DueSheetState extends State<_DueSheet> {
             height: 52,
             child: ElevatedButton.icon(
               onPressed: _valid
-                  ? () => Navigator.pop(
-                context,
-                _Due(
-                  id: widget.nextId,
-                  name: _first(_member!),
-                  desc: _desc.text.trim(),
-                  month: _month.text.trim().isEmpty
-                      ? 'Aug 2026'
-                      : _month.text.trim(),
-                  amount: _value,
-                ),
-              )
+                  ? () {
+                final name = widget.members
+                    .firstWhere((m) => m.$1 == _uid)
+                    .$2;
+                Navigator.pop(
+                  context,
+                  _DueInput(_uid!, name, _desc.text.trim(), _value),
+                );
+              }
                   : null,
               icon: const Icon(Icons.check_rounded),
               label: const Text('বকেয়া যোগ করো'),

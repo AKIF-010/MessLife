@@ -1,7 +1,11 @@
+import 'dart:async';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'dashboard_screen.dart';
+
 import '../services/live_mess.dart';
+import 'dashboard_screen.dart';
 import 'monthly_report_screen.dart';
 
 class MonthlyReport {
@@ -26,11 +30,56 @@ class MonthlyReport {
   final int overdue;
 }
 
+class _ClosedMonthData {
+  const _ClosedMonthData({
+    required this.key,
+    required this.start,
+    required this.meals,
+    required this.mealRate,
+    required this.bazar,
+    required this.deposit,
+  });
+
+  final String key; // "MM_YYYY"
+  final DateTime start;
+  final double meals;
+  final double mealRate;
+  final int bazar;
+  final int deposit;
+
+  static double _n(dynamic v) => (v as num?)?.toDouble() ?? 0;
+
+  static _ClosedMonthData? fromDoc(
+      QueryDocumentSnapshot<Map<String, dynamic>> d,
+      ) {
+    final parts = d.id.split('_');
+    if (parts.length != 2) return null;
+    final m = int.tryParse(parts[0]);
+    final y = int.tryParse(parts[1]);
+    if (m == null || y == null) return null;
+    final data = d.data();
+    return _ClosedMonthData(
+      key: d.id,
+      start: DateTime(y, m),
+      meals: _n(data['total_mess_meals']),
+      mealRate: _n(data['meal_rate']),
+      bazar: _n(data['total_bazar_cost']).round(),
+      deposit: _n(data['total_deposit']).round(),
+    );
+  }
+}
+
+class _LedgerSum {
+  const _LedgerSum(this.dueTotal, this.creditCount, this.overdueCount);
+  static const zero = _LedgerSum(0, 0, 0);
+  final int dueTotal;
+  final int creditCount;
+  final int overdueCount;
+}
+
 /// "Past Reports" – opened from "View complete monthly report" on the dashboard.
 ///
-/// Only months that really belong to THIS mess are listed: from the month the
-/// mess was created up to last month, and only once they were closed. A mess
-/// created this month therefore has no past reports yet.
+/// Realtime: closed (locked) months of THIS mess stream live from Firestore.
 class ArchiveScreen extends StatefulWidget {
   const ArchiveScreen({super.key});
 
@@ -39,24 +88,105 @@ class ArchiveScreen extends StatefulWidget {
 }
 
 class _ArchiveScreenState extends State<ArchiveScreen> {
-  Future<List<LiveClosedMonth>>? _closed;
-  String? _loadedFor; // messId + current month the list was loaded for
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _sub;
+  String? _messId;
+  bool _loading = true;
+  List<_ClosedMonthData> _months = const [];
+  final Map<String, _LedgerSum> _ledgers = {};
 
   @override
   void initState() {
     super.initState();
     LiveMess.instance.addListener(_onLive);
     LiveMess.instance.start();
+    _syncMess();
   }
 
   @override
   void dispose() {
     LiveMess.instance.removeListener(_onLive);
+    _sub?.cancel();
     super.dispose();
   }
 
   void _onLive() {
+    _syncMess();
     if (mounted) setState(() {});
+  }
+
+  void _syncMess() {
+    final live = LiveMess.instance.state;
+    if (live == null || live.messId == _messId) return;
+    _bind(live.messId);
+  }
+
+  void _bind(String messId) {
+    _sub?.cancel();
+    _messId = messId;
+    _months = const [];
+    _ledgers.clear();
+    _loading = true;
+
+    _sub = FirebaseFirestore.instance
+        .collection('messes')
+        .doc(messId)
+        .collection('months')
+        .where('status', isEqualTo: 'locked')
+        .snapshots()
+        .listen(
+          (snap) {
+        if (_messId != messId) return;
+        final currentKey = LiveMess.instance.state?.monthKey;
+        final list = <_ClosedMonthData>[];
+        for (final d in snap.docs) {
+          if (d.id == currentKey) continue;
+          final m = _ClosedMonthData.fromDoc(d);
+          if (m != null) list.add(m);
+        }
+        list.sort((a, b) => b.start.compareTo(a.start));
+        if (!mounted) return;
+        setState(() {
+          _months = list;
+          _loading = false;
+        });
+        for (final m in list) {
+          if (!_ledgers.containsKey(m.key)) _loadLedger(messId, m.key);
+        }
+      },
+      onError: (_) {
+        if (mounted) setState(() => _loading = false);
+      },
+    );
+  }
+
+  // Closed month locked => ledger immutable, tai ekbar fetch + cache.
+  Future<void> _loadLedger(String messId, String monthKey) async {
+    _ledgers[monthKey] = _LedgerSum.zero; // duplicate fetch thamate
+    try {
+      final snap = await FirebaseFirestore.instance
+          .collection('messes')
+          .doc(messId)
+          .collection('months')
+          .doc(monthKey)
+          .collection('member_ledger')
+          .get();
+      var due = 0.0;
+      var credit = 0;
+      var overdue = 0;
+      for (final d in snap.docs) {
+        final b = (d.data()['closing_balance'] as num?)?.toDouble() ?? 0;
+        if (b <= -0.01) {
+          due += -b;
+          overdue++;
+        } else if (b >= 0.01) {
+          credit++;
+        }
+      }
+      _ledgers[monthKey] = _LedgerSum(due.round(), credit, overdue);
+    } catch (_) {
+      _ledgers[monthKey] = _LedgerSum.zero;
+    }
+    if (mounted && _messId == messId) setState(() {});
   }
 
   static String _fmtMoney(int n) {
@@ -74,22 +204,26 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   static String _fmtMeals(double v) =>
       v % 1 == 0 ? v.toInt().toString() : v.toStringAsFixed(1);
 
-  MonthlyReport _toReport(LiveClosedMonth m) => MonthlyReport(
-    month: liveMonthLabel(m.month),
-    mealRate: m.mealRate.toStringAsFixed(2),
-    meals: _fmtMeals(m.meals),
-    bazar: _fmtMoney(m.bazar),
-    deposit: _fmtMoney(m.deposit),
-    due: '৳${m.dueTotal}',
-    credit: m.creditCount,
-    overdue: m.overdueCount,
-  );
+  MonthlyReport _toReport(_ClosedMonthData m) {
+    final l = _ledgers[m.key] ?? _LedgerSum.zero;
+    return MonthlyReport(
+      month: liveMonthLabel(m.start),
+      mealRate: m.mealRate.toStringAsFixed(2),
+      meals: _fmtMeals(m.meals),
+      bazar: _fmtMoney(m.bazar),
+      deposit: _fmtMoney(m.deposit),
+      due: '৳${l.dueTotal}',
+      credit: l.creditCount,
+      overdue: l.overdueCount,
+    );
+  }
 
   void _openMonth(BuildContext context, MonthlyReport report) {
     final detail = reportDetailFor(report.month);
     if (detail == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${report.month}: report data not available yet')),
+        SnackBar(
+            content: Text('${report.month}: report data not available yet')),
       );
       return;
     }
@@ -101,14 +235,8 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   @override
   Widget build(BuildContext context) {
     final live = LiveMess.instance.state;
-    // (Re)load the closed months when the mess or the calendar month changes.
-    if (live != null) {
-      final token = '${live.messId}|${live.monthKey}';
-      if (_loadedFor != token) {
-        _loadedFor = token;
-        _closed = LiveMess.instance.loadClosedMonths();
-      }
-    }
+    final reports = [for (final m in _months) _toReport(m)];
+    final loadingList = live != null && _loading;
 
     return Theme(
       data: buildMessLifeTheme(),
@@ -120,79 +248,67 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
         ),
         child: Scaffold(
           backgroundColor: MessLifeColors.background,
-          body: FutureBuilder<List<LiveClosedMonth>>(
-            future: _closed,
-            builder: (context, snap) {
-              final reports = [
-                for (final m in snap.data ?? const <LiveClosedMonth>[])
-                  _toReport(m),
-              ];
-              final loadingList =
-                  live != null && snap.connectionState != ConnectionState.done;
-              return Column(
-                children: [
-                  _ArchiveHeader(monthCount: reports.length),
-                  Expanded(
-                    child: ScrollConfiguration(
-                      behavior: ScrollConfiguration.of(context)
-                          .copyWith(overscroll: false),
-                      child: ListView(
-                        physics: const ClampingScrollPhysics(),
-                        padding: const EdgeInsets.fromLTRB(12, 14, 12, 22),
-                        children: [
-                          if (live != null)
-                            _LiveReportCard(
-                              title: liveMonthLabel(live.monthStart),
-                              // Home already shows the live figures.
-                              onOpen: () => Navigator.of(context).pop(),
-                            ),
-                          const SizedBox(height: 16),
-                          const Padding(
-                            padding: EdgeInsets.fromLTRB(4, 0, 4, 8),
-                            child: Text(
-                              'মাসওয়ারি রিপোর্ট',
-                              style: TextStyle(
-                                color: MessLifeColors.textSecondary,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
+          body: Column(
+            children: [
+              _ArchiveHeader(monthCount: reports.length),
+              Expanded(
+                child: ScrollConfiguration(
+                  behavior: ScrollConfiguration.of(context)
+                      .copyWith(overscroll: false),
+                  child: ListView(
+                    physics: const ClampingScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(12, 14, 12, 22),
+                    children: [
+                      if (live != null)
+                        _LiveReportCard(
+                          title: liveMonthLabel(live.monthStart),
+                          onOpen: () => Navigator.of(context).pop(),
+                        ),
+                      const SizedBox(height: 16),
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(4, 0, 4, 8),
+                        child: Text(
+                          'মাসওয়ারি রিপোর্ট',
+                          style: TextStyle(
+                            color: MessLifeColors.textSecondary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      if (loadingList)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 30),
+                          child: Center(
+                            child: CircularProgressIndicator(
+                              color: MessLifeColors.primary,
                             ),
                           ),
-                          if (loadingList)
-                            const Padding(
-                              padding: EdgeInsets.symmetric(vertical: 30),
-                              child: Center(
-                                child: CircularProgressIndicator(
-                                  color: MessLifeColors.primary,
-                                ),
-                              ),
-                            )
-                          else if (reports.isEmpty)
-                            _EmptyArchive(
-                              started: live == null
-                                  ? null
-                                  : liveMonthLabel(live.firstMonth),
-                            ),
-                          for (final report in reports) ...[
-                            MonthlyReportCard(
-                              report: report,
-                              onTap: () => _openMonth(context, report),
-                            ),
-                            const SizedBox(height: 12),
-                          ],
-                        ],
-                      ),
-                    ),
+                        )
+                      else if (reports.isEmpty)
+                        _EmptyArchive(
+                          started: live == null
+                              ? null
+                              : liveMonthLabel(live.firstMonth),
+                        ),
+                      for (final report in reports) ...[
+                        MonthlyReportCard(
+                          report: report,
+                          onTap: () => _openMonth(context, report),
+                        ),
+                        const SizedBox(height: 12),
+                      ],
+                    ],
                   ),
-                  DashboardBottomNavigation(
-                    selectedIndex: 0,
-                    onSelected: (index) {
-                      if (index == 0) Navigator.of(context).pop();
-                    },
-                  ),
-                ],
-              );
-            },
+                ),
+              ),
+              DashboardBottomNavigation(
+                selectedIndex: 0,
+                onSelected: (index) {
+                  if (index == 0) Navigator.of(context).pop();
+                },
+              ),
+            ],
           ),
         ),
       ),
@@ -387,7 +503,7 @@ class _LiveReportCard extends StatelessWidget {
                           fontWeight: FontWeight.w800,
                         ),
                       ),
-                      Text(
+                      const Text(
                         'Current month · still open',
                         style: TextStyle(
                           color: MessLifeColors.textSecondary,
@@ -580,7 +696,8 @@ class _ClosedPill extends StatelessWidget {
       child: const Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.lock_outline_rounded, size: 12, color: MessLifeColors.mint),
+          Icon(Icons.lock_outline_rounded,
+              size: 12, color: MessLifeColors.mint),
           SizedBox(width: 4),
           Text(
             'Closed',

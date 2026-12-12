@@ -1,9 +1,11 @@
 // File: lib/screens/monthly_summary_screen.dart
+import 'dart:async';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/auth_service.dart';
-import '../services/user_service.dart';
 import 'bazar_screen.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
@@ -31,19 +33,53 @@ String _taka(int n) {
   return '৳$b';
 }
 
-String _signedTaka(int n) => n < 0 ? '−${_taka(n)}' : '+${_taka(n)}';
+String _meals(double m) {
+  final r = (m * 100).round() / 100;
+  return r % 1 == 0 ? r.toInt().toString() : r.toString();
+}
 
-String _meals(double m) => m % 1 == 0 ? m.toInt().toString() : m.toString();
+double _n(dynamic v) => v is num ? v.toDouble() : 0.0;
+double _money(double v) => (v * 100).round() / 100;
+
+String _firstName(String s) {
+  final t = s.trim();
+  return t.isEmpty ? '' : t.split(RegExp(r'\s+')).first;
+}
 
 // ───────── Model ─────────
 
 class _Member {
-  const _Member(this.name, this.meals, this.paid, {this.isMe = false});
+  const _Member({
+    required this.uid,
+    required this.name,
+    required this.meals,
+    required this.paid,
+    required this.rent,
+    required this.utility,
+    required this.mealRate,
+    this.isMe = false,
+  });
+
+  final String uid;
   final String name;
   final double meals;
-  final int paid;
+  final int? paid; // null = not visible to this user
+  final int rent;
+  final int utility;
+  final double mealRate;
   final bool isMe;
+
+  int get mealCost => (meals * mealRate).round();
+  int get total => rent + utility + mealCost;
 }
+
+class _UtilItem {
+  const _UtilItem(this.label, this.amount);
+  final String label;
+  final int amount;
+}
+
+typedef _Doc = QueryDocumentSnapshot<Map<String, dynamic>>;
 
 // ───────── Screen ─────────
 
@@ -55,52 +91,268 @@ class MonthlySummaryScreen extends StatefulWidget {
 }
 
 class _MonthlySummaryScreenState extends State<MonthlySummaryScreen> {
-  // Sample data until it is stored in Firestore. The same numbers are shown
-  // for every month; only the labels change.
-  static const int _seatRent = 2500;
-  static const int _utility = 480;
-  static const double _mealRate = 53.47;
-  static const double _messTotalMeals = 191.5;
-  static const int _messTotalBazar = 10740;
+  final _db = FirebaseFirestore.instance;
 
-  late DateTime _month = DateTime(
-    DateTime.now().year,
-    DateTime.now().month,
-  );
+  late DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
   bool _utilityOpen = false;
-  String _me = 'You';
+
+  String? _uid;
+  String? _messId;
+  bool _loading = true;
+  bool _isManager = false;
+  bool? _paySubManager;
+  Object? _error;
+
+  Map<String, dynamic> _monthData = {};
+  List<_Doc> _memberDocs = [];
+  List<_Doc> _mealDocs = [];
+  List<_Doc> _payDocs = [];
+  List<_Doc> _billDocs = [];
+
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _monthSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _membersSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _mealsSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _paySub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _billSub;
+
+  String get _monthKey =>
+      '${_month.month.toString().padLeft(2, '0')}_${_month.year}';
 
   @override
   void initState() {
     super.initState();
-    _loadMe();
+    _uid = AuthService.instance.currentUser?.uid;
+    if (_uid == null) {
+      _loading = false;
+    } else {
+      _listenUser();
+    }
   }
 
-  Future<void> _loadMe() async {
-    final user = AuthService.instance.currentUser;
-    if (user == null) return;
-    final dn = (user.displayName ?? '').trim();
-    var name = dn.isEmpty ? '' : dn.split(RegExp(r'\s+')).first;
-    try {
-      final d = await UserService.instance.getUser(user.uid);
-      final f = (d?['first_name'] as String?)?.trim() ?? '';
-      if (f.isNotEmpty) name = f;
-    } catch (_) {}
-    if (name.isNotEmpty && mounted) setState(() => _me = name);
+  @override
+  void dispose() {
+    _userSub?.cancel();
+    _cancelMessSubs();
+    super.dispose();
   }
 
-  List<_Member> get _members => [
-    _Member(_me, 33.5, 3500, isMe: true),
-    const _Member('Sumon', 28, 4000),
-    const _Member('Akif', 35, 4200),
-    const _Member('Saiful', 22.5, 3000),
-    const _Member('Mushfiq', 30, 3800),
+  void _fail(Object e) {
+    if (!mounted) return;
+    setState(() {
+      _error = e;
+      _loading = false;
+    });
+  }
+
+  void _listenUser() {
+    _userSub = _db.collection('users').doc(_uid).snapshots().listen((s) {
+      final id = s.data()?['current_mess_id'] as String?;
+      if (id != _messId) {
+        _messId = id;
+        _listenMess();
+      } else if (_loading && id == null) {
+        setState(() => _loading = false);
+      }
+    }, onError: _fail);
+  }
+
+  void _cancelMessSubs() {
+    _monthSub?.cancel();
+    _membersSub?.cancel();
+    _mealsSub?.cancel();
+    _paySub?.cancel();
+    _billSub?.cancel();
+    _monthSub = _membersSub = _mealsSub = _paySub = _billSub = null;
+    _paySubManager = null;
+  }
+
+  void _listenMess() {
+    _cancelMessSubs();
+    _monthData = {};
+    _memberDocs = [];
+    _mealDocs = [];
+    _payDocs = [];
+    _billDocs = [];
+    _error = null;
+
+    final messId = _messId;
+    if (messId == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    if (mounted) setState(() => _loading = true);
+
+    final mess = _db.collection('messes').doc(messId);
+    final month = mess.collection('months').doc(_monthKey);
+
+    _membersSub = mess.collection('members').snapshots().listen((s) {
+      _memberDocs = s.docs;
+      Map<String, dynamic>? mine;
+      for (final d in s.docs) {
+        if (d.id == _uid) mine = d.data();
+      }
+      final mgr = mine != null &&
+          mine['is_active'] == true &&
+          (mine['role'] == 'admin' || mine['is_manager'] == true);
+      _isManager = mgr;
+      if (_paySubManager != mgr) _listenPayments();
+      _refresh();
+    }, onError: _fail);
+
+    _monthSub = month.snapshots().listen((s) {
+      _monthData = s.data() ?? {};
+      _refresh();
+    }, onError: _fail);
+
+    _mealsSub = month.collection('meals').snapshots().listen((s) {
+      _mealDocs = s.docs;
+      _refresh();
+    }, onError: _fail);
+
+    _billSub = month.collection('utility_bills').snapshots().listen((s) {
+      _billDocs = s.docs;
+      _refresh();
+    }, onError: _fail);
+  }
+
+  void _listenPayments() {
+    _paySub?.cancel();
+    final messId = _messId;
+    if (messId == null) return;
+    _paySubManager = _isManager;
+    final col = _db
+        .collection('messes')
+        .doc(messId)
+        .collection('months')
+        .doc(_monthKey)
+        .collection('payments');
+    final Query<Map<String, dynamic>> q =
+    _isManager ? col : col.where('member_id', isEqualTo: _uid);
+    _paySub = q.snapshots().listen((s) {
+      _payDocs = s.docs;
+      _refresh();
+    }, onError: _fail);
+  }
+
+  void _refresh() {
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _error = null;
+    });
+  }
+
+  // ───── derived data ─────
+
+  bool _isActive(Map<String, dynamic> d) {
+    if (d['is_active'] != true) return false;
+    final st = d['status'];
+    return st == null || st == 'active';
+  }
+
+  List<_Doc> get _activeMemberDocs =>
+      _memberDocs.where((d) => _isActive(d.data())).toList();
+
+  Map<String, double> get _mealsByUid {
+    final out = <String, double>{};
+    for (final d in _mealDocs) {
+      final mm = d.data()['member_meals'];
+      if (mm is! Map) continue;
+      mm.forEach((uid, v) {
+        if (v is Map) out[uid as String] = (out[uid] ?? 0) + _n(v['total']);
+      });
+    }
+    return out;
+  }
+
+  Map<String, double> get _paidByUid {
+    final out = <String, double>{};
+    for (final d in _payDocs) {
+      final p = d.data();
+      if (p['is_voided'] == true) continue;
+      final id = p['member_id'] as String?;
+      if (id == null) continue;
+      final amt = _n(p['amount']);
+      out[id] = (out[id] ?? 0) + (p['payment_type'] == 'refund' ? -amt : amt);
+    }
+    return out;
+  }
+
+  List<_Doc> get _publishedBills => _billDocs.where((d) {
+    final st = d.data()['status'];
+    return st == 'published' || st == 'locked';
+  }).toList();
+
+  double _utilityShare(Map<String, dynamic> bill, String uid) {
+    if (bill['allocation_method'] == 'custom') {
+      final shares = bill['member_shares'];
+      return shares is Map ? _n(shares[uid]) : 0;
+    }
+    return _n(bill['per_member_amount']);
+  }
+
+  double _utilityFor(String uid) {
+    var sum = 0.0;
+    for (final b in _publishedBills) {
+      sum += _utilityShare(b.data(), uid);
+    }
+    return _money(sum);
+  }
+
+  List<_UtilItem> _utilityItemsFor(String uid) => [
+    for (final b in _publishedBills)
+      if (_utilityShare(b.data(), uid) > 0)
+        _UtilItem(
+          (b.data()['title'] as String?) ?? 'Utility',
+          _utilityShare(b.data(), uid).round(),
+        ),
   ];
 
-  int _mealCost(double meals) => (meals * _mealRate).round();
-  int _total(_Member m) => _seatRent + _utility + _mealCost(m.meals);
+  double get _totalBazar => _n(_monthData['total_bazar_cost']);
 
-  /// Last 12 months, newest first.
+  double get _messTotalMeals {
+    final live = _mealsByUid.values.fold<double>(0, (a, b) => a + b);
+    return live > 0 ? live : _n(_monthData['total_mess_meals']);
+  }
+
+  double get _mealRate {
+    final cached = _n(_monthData['meal_rate']);
+    if (cached > 0) return cached;
+    final m = _messTotalMeals;
+    return m > 0 ? _money(_totalBazar / m) : 0;
+  }
+
+  List<_Member> get _members {
+    final meals = _mealsByUid;
+    final paid = _paidByUid;
+    final rate = _mealRate;
+    final list = <_Member>[];
+    for (final d in _activeMemberDocs) {
+      final m = d.data();
+      final uid = d.id;
+      final isMe = uid == _uid;
+      final visible = _isManager || isMe;
+      list.add(_Member(
+        uid: uid,
+        name: _firstName((m['name'] as String?) ?? ''),
+        meals: meals[uid] ?? 0,
+        paid: visible ? (paid[uid] ?? 0).round() : null,
+        rent: _n(m['seat_rent']).round(),
+        utility: _utilityFor(uid).round(),
+        mealRate: rate,
+        isMe: isMe,
+      ));
+    }
+    list.sort((a, b) {
+      if (a.isMe != b.isMe) return a.isMe ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return list;
+  }
+
+  // ───── month picker ─────
+
   List<DateTime> get _monthOptions {
     final n = DateTime.now();
     return [for (var i = 0; i < 12; i++) DateTime(n.year, n.month - i)];
@@ -178,13 +430,16 @@ class _MonthlySummaryScreenState extends State<MonthlySummaryScreen> {
         ),
       ),
     );
-    if (picked != null && mounted) {
+    if (picked != null && mounted && picked != _month) {
       setState(() {
         _month = picked;
         _utilityOpen = false;
       });
+      _listenMess();
     }
   }
+
+  // ───── navigation ─────
 
   void _go(Widget screen) {
     Navigator.of(context).pushAndRemoveUntil(
@@ -208,11 +463,81 @@ class _MonthlySummaryScreenState extends State<MonthlySummaryScreen> {
     }
   }
 
+  // ───── build ─────
+
+  Widget _body() {
+    if (_loading) {
+      return const Center(
+        child: CircularProgressIndicator(color: MessLifeColors.primary),
+      );
+    }
+    if (_error != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            'Could not load data.\n$_error',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: MessLifeColors.textSecondary),
+          ),
+        ),
+      );
+    }
+    if (_messId == null) {
+      return const Center(
+        child: Text(
+          'You are not in a mess yet.',
+          style: TextStyle(color: MessLifeColors.textSecondary),
+        ),
+      );
+    }
+
+    final members = _members;
+    final meIdx = members.indexWhere((m) => m.isMe);
+    final me = meIdx >= 0 ? members[meIdx] : null;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
+      children: [
+        _MessStatsCard(
+          totalMeals: _messTotalMeals,
+          mealRate: _mealRate,
+          totalBazar: _totalBazar.round(),
+        ),
+        const SizedBox(height: 14),
+        if (me != null)
+          _MyCostCard(
+            monthName: _monthsFull[_month.month - 1].toUpperCase(),
+            year: _month.year,
+            seatRent: me.rent,
+            utility: me.utility,
+            utilityItems: _utilityItemsFor(me.uid),
+            meals: me.meals,
+            mealRate: me.mealRate,
+            mealCost: me.mealCost,
+            total: me.total,
+            utilityOpen: _utilityOpen,
+            onUtility: () => setState(() => _utilityOpen = !_utilityOpen),
+          ),
+        const SizedBox(height: 20),
+        const Padding(
+          padding: EdgeInsets.only(left: 2, bottom: 10),
+          child: Text(
+            'Member Summary',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: MessLifeColors.textPrimary,
+            ),
+          ),
+        ),
+        _MemberTable(members: members),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final members = _members;
-    final me = members.firstWhere((m) => m.isMe);
-
     return Theme(
       data: buildMessLifeTheme(),
       child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -226,48 +551,7 @@ class _MonthlySummaryScreenState extends State<MonthlySummaryScreen> {
           body: Column(
             children: [
               _Header(monthLabel: _short(_month), onMonth: _pickMonth),
-              Expanded(
-                child: ListView(
-                  padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
-                  children: [
-                    _MessStatsCard(
-                      totalMeals: _messTotalMeals,
-                      mealRate: _mealRate,
-                      totalBazar: _messTotalBazar,
-                    ),
-                    const SizedBox(height: 14),
-                    _MyCostCard(
-                      monthName: _monthsFull[_month.month - 1].toUpperCase(),
-                      year: _month.year,
-                      seatRent: _seatRent,
-                      utility: _utility,
-                      meals: me.meals,
-                      mealRate: _mealRate,
-                      mealCost: _mealCost(me.meals),
-                      total: _total(me),
-                      utilityOpen: _utilityOpen,
-                      onUtility: () =>
-                          setState(() => _utilityOpen = !_utilityOpen),
-                    ),
-                    const SizedBox(height: 20),
-                    const Padding(
-                      padding: EdgeInsets.only(left: 2, bottom: 10),
-                      child: Text(
-                        'Member Summary',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: MessLifeColors.textPrimary,
-                        ),
-                      ),
-                    ),
-                    _MemberTable(
-                      members: members,
-                      total: _total,
-                    ),
-                  ],
-                ),
-              ),
+              Expanded(child: _body()),
               DashboardBottomNavigation(selectedIndex: 0, onSelected: _onNav),
             ],
           ),
@@ -503,6 +787,7 @@ class _MyCostCard extends StatelessWidget {
     required this.year,
     required this.seatRent,
     required this.utility,
+    required this.utilityItems,
     required this.meals,
     required this.mealRate,
     required this.mealCost,
@@ -515,6 +800,7 @@ class _MyCostCard extends StatelessWidget {
   final int year;
   final int seatRent;
   final int utility;
+  final List<_UtilItem> utilityItems;
   final double meals;
   final double mealRate;
   final int mealCost;
@@ -554,11 +840,13 @@ class _MyCostCard extends StatelessWidget {
           _CostRow(title: 'Seat Rent', amount: _taka(seatRent)),
           const _DashedLine(),
           InkWell(
-            onTap: onUtility,
+            onTap: utilityItems.isEmpty ? null : onUtility,
             child: _CostRow(
               title: 'Utility (per head)',
               amount: _taka(utility),
-              trailing: AnimatedRotation(
+              trailing: utilityItems.isEmpty
+                  ? null
+                  : AnimatedRotation(
                 turns: utilityOpen ? 0.5 : 0,
                 duration: const Duration(milliseconds: 180),
                 child: const Icon(
@@ -571,13 +859,41 @@ class _MyCostCard extends StatelessWidget {
           ),
           AnimatedCrossFade(
             duration: const Duration(milliseconds: 220),
-            crossFadeState: utilityOpen
+            crossFadeState: utilityOpen && utilityItems.isNotEmpty
                 ? CrossFadeState.showSecond
                 : CrossFadeState.showFirst,
             firstChild: const SizedBox(width: double.infinity),
-            secondChild: const Padding(
-              padding: EdgeInsets.only(top: 2),
-              child: UtilityBreakdown(),
+            secondChild: Padding(
+              padding: const EdgeInsets.only(bottom: 6, left: 4),
+              child: Column(
+                children: [
+                  for (final u in utilityItems)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              u.label,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: MessLifeColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            _taka(u.amount),
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: MessLifeColors.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
           const _DashedLine(),
@@ -708,9 +1024,8 @@ class _DashedLine extends StatelessWidget {
 // ───────── Member table ─────────
 
 class _MemberTable extends StatelessWidget {
-  const _MemberTable({required this.members, required this.total});
+  const _MemberTable({required this.members});
   final List<_Member> members;
-  final int Function(_Member) total;
 
   @override
   Widget build(BuildContext context) {
@@ -750,12 +1065,12 @@ class _MemberTable extends StatelessWidget {
   }
 
   Widget _row(_Member m) {
-    final t = total(m);
-    final bal = m.paid - t;
-    final negative = bal < 0;
+    final t = m.total;
+    final paid = m.paid;
+    final bal = paid == null ? null : paid - t;
+    final negative = bal != null && bal < 0;
 
-    Widget cell(int flex, String text,
-        {Color? color, FontWeight? weight}) {
+    Widget cell(int flex, String text, {Color? color, FontWeight? weight}) {
       return Expanded(
         flex: flex,
         child: Align(
@@ -824,11 +1139,19 @@ class _MemberTable extends StatelessWidget {
           ),
           cell(14, _meals(m.meals), weight: FontWeight.w500),
           cell(19, _taka(t)),
-          cell(19, _taka(m.paid), color: MessLifeColors.success),
+          cell(
+            19,
+            paid == null ? '—' : _taka(paid),
+            color: MessLifeColors.success,
+          ),
           cell(
             20,
-            negative ? '−${_taka(bal)}' : '+${_taka(bal)}',
-            color: negative ? MessLifeColors.danger : MessLifeColors.success,
+            bal == null
+                ? '—'
+                : (negative ? '−${_taka(bal)}' : '+${_taka(bal)}'),
+            color: bal == null
+                ? MessLifeColors.textSecondary
+                : (negative ? MessLifeColors.danger : MessLifeColors.success),
             weight: FontWeight.w800,
           ),
         ],

@@ -1,9 +1,13 @@
 // File: lib/screens/account_screen.dart
+import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/auth_service.dart';
+import 'bazar_screen.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
 import 'dashboard_screen.dart';
@@ -20,7 +24,6 @@ const _monthShort = [
   'Nov', 'Dec',
 ];
 
-/// 5181 -> ৳5,181
 String _taka(int v) {
   final s = v.abs().toString();
   final b = StringBuffer();
@@ -33,40 +36,62 @@ String _taka(int v) {
 
 String _signedTaka(int v) => v < 0 ? '−${_taka(v)}' : '+${_taka(v)}';
 
-String _num(double v) => v % 1 == 0 ? v.toInt().toString() : v.toString();
+String _num(double v) {
+  final r = (v * 100).round() / 100;
+  return r % 1 == 0 ? r.toInt().toString() : r.toString();
+}
 
-// ───────── Model (local, in-memory for now) ─────────
+double _n(dynamic v) => v is num ? v.toDouble() : 0.0;
+double _roundMoney(double v) => (v * 100).round() / 100;
+
+String _nowIso() => DateTime.now().toUtc().toIso8601String();
+
+String _fmtDate(dynamic iso) {
+  if (iso is! String || iso.isEmpty) return '';
+  final d = DateTime.tryParse(iso)?.toLocal();
+  if (d == null) return '';
+  return '${_monthShort[d.month - 1]} ${d.day}';
+}
+
+// ───────── Models ─────────
 
 class _Member {
-  _Member(
-      this.fullName, {
-        required this.meals,
-        required this.mealCost,
-        required this.mealDeposit,
-        required this.rent,
-        this.rentPaidOn,
-        this.utilityPaidOn,
-        this.isAdmin = false,
-      });
+  const _Member({
+    required this.uid,
+    required this.fullName,
+    required this.meals,
+    required this.mealCost,
+    required this.mealDeposit,
+    required this.rent,
+    required this.rentPaid,
+    required this.rentPaidOn,
+    required this.utilityPaid,
+    required this.utilityPaidOn,
+    required this.isAdmin,
+  });
 
+  final String uid;
   final String fullName;
   final double meals;
   final int mealCost;
-  int mealDeposit;
-  int rent;
-  String? rentPaidOn;
-  String? utilityPaidOn;
+  final int mealDeposit;
+  final int rent;
+  final bool rentPaid;
+  final String rentPaidOn;
+  final bool utilityPaid;
+  final String utilityPaidOn;
   final bool isAdmin;
 
-  String get firstName => fullName.split(' ').first;
-  bool get rentPaid => rentPaidOn != null;
-  bool get utilityPaid => utilityPaidOn != null;
+  String get firstName {
+    final t = fullName.trim();
+    return t.isEmpty ? '' : t.split(RegExp(r'\s+')).first;
+  }
 }
 
 class _UtilityItem {
-  _UtilityItem(this.name, this.amount);
-  String name;
-  int amount;
+  const _UtilityItem(this.name, this.amount);
+  final String name;
+  final int amount;
 }
 
 class _Deposit {
@@ -76,6 +101,8 @@ class _Deposit {
   final int amount;
   final String date;
 }
+
+typedef _Doc = QueryDocumentSnapshot<Map<String, dynamic>>;
 
 // ───────── Screen ─────────
 
@@ -88,74 +115,372 @@ class AccountScreen extends StatefulWidget {
 
 class _AccountScreenState extends State<AccountScreen> {
   static const _tabs = ['Statement', 'Deposits', 'Rent', 'Utility'];
-  static const _mealRate = 53.47;
-  static const _bazarTotal = 10740;
+  static const _billId = 'main';
 
-  static final _latestMonth = DateTime(2026, 8);
-  static final _earliestMonth = DateTime(2026, 1);
+  final _db = FirebaseFirestore.instance;
+
+  late final DateTime _latestMonth =
+  DateTime(DateTime.now().year, DateTime.now().month);
+  late final DateTime _earliestMonth =
+  DateTime(DateTime.now().year, DateTime.now().month - 11);
 
   int _tab = 0;
-  DateTime _month = DateTime(2026, 8);
+  late DateTime _month = _latestMonth;
   int? _openLedger;
-  bool _published = true;
 
-  // Sample data until accounts are stored in Firestore. The same sample is
-  // shown for every month.
-  late final List<_Member> _members = [
-    _Member('Akif Hossain', meals: 33.5, mealCost: 1791, mealDeposit: 2000,
-        rent: 3000, rentPaidOn: 'Aug 1', utilityPaidOn: 'Aug 1', isAdmin: true),
-    _Member('Rakib Hasan', meals: 24.5, mealCost: 1310, mealDeposit: 1500,
-        rent: 2500, rentPaidOn: 'Aug 1'),
-    _Member('Solikath Islam', meals: 18, mealCost: 963, mealDeposit: 1000,
-        rent: 2500),
-    _Member('Sourov Ahmed', meals: 21.5, mealCost: 1150, mealDeposit: 1200,
-        rent: 2700),
-    _Member('Saiful Alam', meals: 28, mealCost: 1497, mealDeposit: 1800,
-        rent: 2500),
-    _Member('Mushfiq Ullah', meals: 22, mealCost: 1176, mealDeposit: 2200,
-        rent: 2500),
-    _Member('Maruf Hossain', meals: 24, mealCost: 1283, mealDeposit: 1400,
-        rent: 2700),
-  ];
+  String? _uid;
+  String? _messId;
+  bool _loading = true;
+  bool _isManager = false;
+  bool? _paySubManager;
+  Object? _error;
 
-  late final List<_UtilityItem> _utility = [
-    _UtilityItem('Current Bill', 1200),
-    _UtilityItem('WiFi Bill', 650),
-    _UtilityItem('Cleaner', 500),
-    _UtilityItem('Gas Bill', 380),
-  ];
+  String _messName = '';
+  bool _monthExists = false;
+  Map<String, dynamic> _monthData = {};
+  Map<String, dynamic>? _bill;
+  List<_Doc> _memberDocs = [];
+  List<_Doc> _mealDocs = [];
+  List<_Doc> _payDocs = [];
 
-  late final List<_Deposit> _history = [
-    const _Deposit('Maruf Hossain', '', 1400, 'Aug 6'),
-    const _Deposit('Mushfiq Ullah', '', 2200, 'Aug 4'),
-    const _Deposit('Saiful Alam', '', 1800, 'Aug 5'),
-    const _Deposit('Sourov Ahmed', '', 1200, 'Aug 3'),
-    const _Deposit('Solikath Islam', 'Partial', 1000, 'Aug 2'),
-    const _Deposit('Rakib Hasan', '', 1500, 'Aug 2'),
-    const _Deposit('Akif Hossain', 'Monthly', 2000, 'Aug 1'),
-  ];
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _messSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _membersSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _monthSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _mealsSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _paySub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _billSub;
 
-  // ── Derived numbers ──
+  String get _monthKey =>
+      '${_month.month.toString().padLeft(2, '0')}_${_month.year}';
+
+  DocumentReference<Map<String, dynamic>> get _messRef =>
+      _db.collection('messes').doc(_messId);
+  DocumentReference<Map<String, dynamic>> get _monthRef =>
+      _messRef.collection('months').doc(_monthKey);
+
+  @override
+  void initState() {
+    super.initState();
+    _uid = AuthService.instance.currentUser?.uid;
+    if (_uid == null) {
+      _loading = false;
+    } else {
+      _listenUser();
+    }
+  }
+
+  @override
+  void dispose() {
+    _userSub?.cancel();
+    _cancelMessSubs();
+    super.dispose();
+  }
+
+  // ───── listeners ─────
+
+  void _fail(Object e) {
+    if (!mounted) return;
+    setState(() {
+      _error = e;
+      _loading = false;
+    });
+  }
+
+  void _refresh() {
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _error = null;
+    });
+  }
+
+  void _listenUser() {
+    _userSub = _db.collection('users').doc(_uid).snapshots().listen((s) {
+      final id = s.data()?['current_mess_id'] as String?;
+      if (id != _messId) {
+        _messId = id;
+        _listenMess();
+      } else if (_loading && id == null) {
+        setState(() => _loading = false);
+      }
+    }, onError: _fail);
+  }
+
+  void _cancelMonthSubs() {
+    _monthSub?.cancel();
+    _mealsSub?.cancel();
+    _paySub?.cancel();
+    _billSub?.cancel();
+    _monthSub = _mealsSub = _paySub = _billSub = null;
+    _paySubManager = null;
+  }
+
+  void _cancelMessSubs() {
+    _messSub?.cancel();
+    _membersSub?.cancel();
+    _messSub = _membersSub = null;
+    _cancelMonthSubs();
+  }
+
+  void _listenMess() {
+    _cancelMessSubs();
+    _messName = '';
+    _memberDocs = [];
+    _isManager = false;
+    _error = null;
+
+    if (_messId == null) {
+      _monthData = {};
+      _monthExists = false;
+      _bill = null;
+      _mealDocs = [];
+      _payDocs = [];
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    if (mounted) setState(() => _loading = true);
+
+    _messSub = _messRef.snapshots().listen((s) {
+      _messName = (s.data()?['mess_name'] as String?) ?? '';
+      _refresh();
+    }, onError: _fail);
+
+    _membersSub = _messRef.collection('members').snapshots().listen((s) {
+      _memberDocs = s.docs;
+      Map<String, dynamic>? mine;
+      for (final d in s.docs) {
+        if (d.id == _uid) mine = d.data();
+      }
+      final mgr = mine != null &&
+          mine['is_active'] == true &&
+          (mine['role'] == 'admin' || mine['is_manager'] == true);
+      _isManager = mgr;
+      if (_paySubManager != mgr) _listenPayments();
+      _refresh();
+    }, onError: _fail);
+
+    _listenMonth();
+  }
+
+  void _listenMonth() {
+    _cancelMonthSubs();
+    _monthData = {};
+    _monthExists = false;
+    _bill = null;
+    _mealDocs = [];
+    _payDocs = [];
+    if (_messId == null) return;
+
+    _monthSub = _monthRef.snapshots().listen((s) {
+      _monthExists = s.exists;
+      _monthData = s.data() ?? {};
+      _refresh();
+    }, onError: _fail);
+
+    _mealsSub = _monthRef.collection('meals').snapshots().listen((s) {
+      _mealDocs = s.docs;
+      _refresh();
+    }, onError: _fail);
+
+    _billSub = _monthRef
+        .collection('utility_bills')
+        .doc(_billId)
+        .snapshots()
+        .listen((s) {
+      _bill = s.data();
+      _refresh();
+    }, onError: _fail);
+
+    _listenPayments();
+  }
+
+  void _listenPayments() {
+    _paySub?.cancel();
+    if (_messId == null) return;
+    _paySubManager = _isManager;
+    final col = _monthRef.collection('payments');
+    final Query<Map<String, dynamic>> q =
+    _isManager ? col : col.where('member_id', isEqualTo: _uid);
+    _paySub = q.snapshots().listen((s) {
+      _payDocs = s.docs;
+      _refresh();
+    }, onError: _fail);
+  }
+
+  // ───── derived data ─────
+
+  Map<String, double> get _mealsByUid {
+    final out = <String, double>{};
+    for (final d in _mealDocs) {
+      final mm = d.data()['member_meals'];
+      if (mm is! Map) continue;
+      mm.forEach((uid, v) {
+        if (v is Map) out[uid as String] = (out[uid] ?? 0) + _n(v['total']);
+      });
+    }
+    return out;
+  }
+
+  Map<String, double> get _paidByUid {
+    final out = <String, double>{};
+    for (final d in _payDocs) {
+      final p = d.data();
+      if (p['is_voided'] == true) continue;
+      final id = p['member_id'] as String?;
+      if (id == null) continue;
+      final amt = _n(p['amount']);
+      out[id] = (out[id] ?? 0) + (p['payment_type'] == 'refund' ? -amt : amt);
+    }
+    return out;
+  }
+
+  double get _bazarTotal => _n(_monthData['total_bazar_cost']);
+
+  double get _messMeals {
+    final live = _mealsByUid.values.fold<double>(0, (a, b) => a + b);
+    return live > 0 ? live : _n(_monthData['total_mess_meals']);
+  }
+
+  double get _mealRate {
+    final cached = _n(_monthData['meal_rate']);
+    if (cached > 0) return cached;
+    final m = _messMeals;
+    return m > 0 ? _roundMoney(_bazarTotal / m) : 0;
+  }
+
+  Map<dynamic, dynamic> _flag(String field, String uid) {
+    final m = _monthData[field];
+    if (m is Map) {
+      final v = m[uid];
+      if (v is Map) return v;
+    }
+    return const {};
+  }
+
+  List<_Member> get _allMembers {
+    final meals = _mealsByUid;
+    final paid = _paidByUid;
+    final rate = _mealRate;
+    final list = <_Member>[];
+    for (final d in _memberDocs) {
+      final m = d.data();
+      if (m['is_active'] != true) continue;
+      final st = m['status'];
+      if (st != null && st != 'active') continue;
+      final uid = d.id;
+      final r = _flag('rent_member_status', uid);
+      final u = _flag('utility_member_paid', uid);
+      final mealCount = meals[uid] ?? 0;
+      list.add(_Member(
+        uid: uid,
+        fullName: ((m['name'] as String?) ?? '').trim(),
+        meals: mealCount,
+        mealCost: (mealCount * rate).round(),
+        mealDeposit: (paid[uid] ?? 0).round(),
+        rent: _n(m['seat_rent']).round(),
+        rentPaid: r['paid'] == true,
+        rentPaidOn: _fmtDate(r['paid_date']),
+        utilityPaid: u['paid'] == true,
+        utilityPaidOn: _fmtDate(u['paid_date']),
+        isAdmin: m['role'] == 'admin',
+      ));
+    }
+    list.sort((a, b) {
+      if (a.isAdmin != b.isAdmin) return a.isAdmin ? -1 : 1;
+      return a.fullName.toLowerCase().compareTo(b.fullName.toLowerCase());
+    });
+    return list;
+  }
+
+  /// Members can only read their own payments (Security Rules), so a
+  /// non-manager sees only their own row.
+  List<_Member> get _members => _isManager
+      ? _allMembers
+      : _allMembers.where((m) => m.uid == _uid).toList();
+
+  List<_UtilityItem> get _utility {
+    final raw = _bill?['items'];
+    if (raw is! List) return [];
+    return [
+      for (final e in raw)
+        if (e is Map)
+          _UtilityItem((e['label'] as String?) ?? '', _n(e['amount']).round()),
+    ];
+  }
+
   int get _utilityTotal => _utility.fold(0, (a, u) => a + u.amount);
+  int get _headCount => _allMembers.length;
   int get _perHead =>
-      _members.isEmpty ? 0 : (_utilityTotal / _members.length).round();
+      _headCount == 0 ? 0 : (_utilityTotal / _headCount).round();
+  bool get _published => _bill?['status'] == 'published';
+
   int _due(_Member m) => m.rent + _perHead + m.mealCost;
   int _balance(_Member m) => m.mealDeposit - _due(m);
 
-  String get _today =>
-      '${_monthShort[_month.month - 1]} ${DateTime.now().day}';
-  String get _monthLabel =>
-      '${_monthShort[_month.month - 1]} ${_month.year}';
-  String get _monthLong =>
-      '${_monthNames[_month.month - 1]} ${_month.year}';
+  List<_Deposit> get _history {
+    final docs = _payDocs.where((d) => d.data()['is_voided'] != true).toList()
+      ..sort((a, b) => ((b.data()['timestamp'] as String?) ?? '')
+          .compareTo((a.data()['timestamp'] as String?) ?? ''));
+    return [
+      for (final d in docs)
+        _Deposit(
+          (d.data()['member_name'] as String?) ?? '',
+          ((d.data()['note'] as String?) ?? '').trim().isNotEmpty
+              ? (d.data()['note'] as String).trim()
+              : (d.data()['payment_type'] == 'partial'
+              ? 'Partial'
+              : d.data()['payment_type'] == 'refund'
+              ? 'Refund'
+              : ''),
+          (d.data()['payment_type'] == 'refund' ? -1 : 1) *
+              _n(d.data()['amount']).round(),
+          _fmtDate(d.data()['timestamp']),
+        ),
+    ];
+  }
 
-  // ── Actions ──
+  String get _monthLabel => '${_monthShort[_month.month - 1]} ${_month.year}';
+  String get _monthLong => '${_monthNames[_month.month - 1]} ${_month.year}';
+
+  // ───── actions ─────
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _run(Future<void> Function() fn) async {
+    try {
+      await fn();
+    } on FirebaseException catch (e) {
+      _toast(e.code == 'permission-denied'
+          ? 'Not allowed (month may be closed).'
+          : (e.message ?? 'Something went wrong'));
+    } catch (_) {
+      _toast('Something went wrong');
+    }
+  }
+
+  /// Rules read the month document (monthOpen), so it must exist first.
+  Future<void> _ensureMonth() async {
+    if (_monthExists) return;
+    await _monthRef.set({
+      'month_key': _monthKey,
+      'status': 'open',
+      'is_closed': false,
+    }, SetOptions(merge: true));
+  }
+
   void _prevMonth() {
     if (!_month.isAfter(_earliestMonth)) return;
     setState(() {
       _month = DateTime(_month.year, _month.month - 1);
       _openLedger = null;
     });
+    _listenMonth();
   }
 
   void _nextMonth() {
@@ -164,35 +489,62 @@ class _AccountScreenState extends State<AccountScreen> {
       _month = DateTime(_month.year, _month.month + 1);
       _openLedger = null;
     });
+    _listenMonth();
   }
 
   Future<void> _addDeposit() async {
     final input = await _showSheet<_DepositInput>(
       context,
-      _DepositSheet(members: _members),
+      _DepositSheet(members: _allMembers),
     );
     if (input == null || !mounted) return;
-    setState(() {
-      input.member.mealDeposit += input.amount;
-      _history.insert(
-        0,
-        _Deposit(
-          input.member.fullName,
-          input.note,
-          input.amount,
-          _today,
-        ),
-      );
+    await _run(() async {
+      await _ensureMonth();
+      final ref = _monthRef.collection('payments').doc();
+      final me = _allMembers.where((m) => m.uid == _uid);
+      await ref.set({
+        'payment_id': ref.id,
+        'member_id': input.member.uid,
+        'member_name': input.member.fullName,
+        'amount': input.amount.toDouble(),
+        'payment_type': 'full',
+        'method': 'cash',
+        'note': input.note,
+        'recorded_by_id': _uid,
+        'recorded_by_name': me.isEmpty ? '' : me.first.fullName,
+        'timestamp': _nowIso(),
+        'is_voided': false,
+        'schema_version': 1.0,
+      });
     });
   }
 
-  void _toggleRent(_Member m) {
-    setState(() => m.rentPaidOn = m.rentPaid ? null : _today);
-  }
+  Future<void> _toggleRent(_Member m) => _run(() async {
+    await _ensureMonth();
+    final paid = !m.rentPaid;
+    await _monthRef.set({
+      'rent_member_status': {
+        m.uid: {
+          'paid': paid,
+          'paid_date': paid ? _nowIso() : null,
+          'rent_amount': m.rent.toDouble(),
+        },
+      },
+    }, SetOptions(merge: true));
+  });
 
-  void _toggleUtility(_Member m) {
-    setState(() => m.utilityPaidOn = m.utilityPaid ? null : _today);
-  }
+  Future<void> _toggleUtility(_Member m) => _run(() async {
+    await _ensureMonth();
+    final paid = !m.utilityPaid;
+    await _monthRef.set({
+      'utility_member_paid': {
+        m.uid: {
+          'paid': paid,
+          'paid_date': paid ? _nowIso() : null,
+        },
+      },
+    }, SetOptions(merge: true));
+  });
 
   Future<void> _editRent(_Member m) async {
     final result = await showDialog<_NameAmount>(
@@ -206,8 +558,51 @@ class _AccountScreenState extends State<AccountScreen> {
         ),
       ),
     );
-    if (result != null && mounted) setState(() => m.rent = result.amount);
+    if (result == null || !mounted) return;
+    await _run(() async {
+      await _messRef
+          .collection('members')
+          .doc(m.uid)
+          .update({'seat_rent': result.amount.toDouble()});
+    });
   }
+
+  Future<void> _saveItems(
+      List<_UtilityItem> items, {
+        String? status,
+      }) =>
+      _run(() async {
+        await _ensureMonth();
+        final total = _roundMoney(
+          items.fold<double>(0, (a, u) => a + u.amount),
+        );
+        final count = _headCount;
+        final data = <String, dynamic>{
+          'title': '$_monthLong utility',
+          'items': [
+            for (var i = 0; i < items.length; i++)
+              {
+                'label': items[i].name,
+                'amount': items[i].amount.toDouble(),
+                'sort_order': i.toDouble(),
+              },
+          ],
+          'total_amount': total,
+          'allocation_method': 'equal_per_active_member',
+          'per_member_amount': count == 0 ? 0.0 : _roundMoney(total / count),
+          'status': status ?? (_bill?['status'] as String?) ?? 'draft',
+          'updated_at': _nowIso(),
+          if (_bill == null) 'created_at': _nowIso(),
+          if (status == 'published') ...{
+            'published_at': _nowIso(),
+            'published_by': _uid,
+          },
+        };
+        await _monthRef
+            .collection('utility_bills')
+            .doc(_billId)
+            .set(data, SetOptions(merge: true));
+      });
 
   Future<void> _addCategory() async {
     final result = await showDialog<_NameAmount>(
@@ -216,12 +611,13 @@ class _AccountScreenState extends State<AccountScreen> {
         const _NameAmountDialog(title: 'Add Category', action: 'Add'),
       ),
     );
-    if (result != null && mounted) {
-      setState(() => _utility.add(_UtilityItem(result.name, result.amount)));
-    }
+    if (result == null || !mounted) return;
+    await _saveItems([..._utility, _UtilityItem(result.name, result.amount)]);
   }
 
-  Future<void> _editCategory(_UtilityItem item) async {
+  Future<void> _editCategory(int index) async {
+    final items = _utility;
+    final item = items[index];
     final result = await showDialog<_NameAmount>(
       context: context,
       builder: (_) => _themed(
@@ -233,15 +629,14 @@ class _AccountScreenState extends State<AccountScreen> {
         ),
       ),
     );
-    if (result != null && mounted) {
-      setState(() {
-        item.name = result.name;
-        item.amount = result.amount;
-      });
-    }
+    if (result == null || !mounted) return;
+    items[index] = _UtilityItem(result.name, result.amount);
+    await _saveItems(items);
   }
 
-  Future<void> _deleteCategory(_UtilityItem item) async {
+  Future<void> _deleteCategory(int index) async {
+    final items = _utility;
+    final item = items[index];
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => _themed(
@@ -277,8 +672,13 @@ class _AccountScreenState extends State<AccountScreen> {
         ),
       ),
     );
-    if (ok == true && mounted) setState(() => _utility.remove(item));
+    if (ok != true || !mounted) return;
+    items.removeAt(index);
+    await _saveItems(items);
   }
+
+  Future<void> _togglePublish() =>
+      _saveItems(_utility, status: _published ? 'draft' : 'published');
 
   void _onNav(int index) {
     final nav = Navigator.of(context);
@@ -295,16 +695,51 @@ class _AccountScreenState extends State<AccountScreen> {
         nav.pop();
         nav.push(MaterialPageRoute(builder: (_) => const ChatsScreen()));
       default:
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(content: Text('Coming soon')));
+        nav.pop();
+        nav.push(MaterialPageRoute(builder: (_) => const BazarScreen()));
     }
   }
 
-  // ── Build ──
-  @override
-  Widget build(BuildContext context) {
-    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+  // ───── build ─────
+
+  Widget _stateMessage(String text, IconData icon) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 34, color: MessLifeColors.primary),
+            const SizedBox(height: 12),
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: MessLifeColors.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _content() {
+    if (_loading) {
+      return const Center(
+        child: CircularProgressIndicator(color: MessLifeColors.primary),
+      );
+    }
+    if (_error != null) {
+      return _stateMessage(
+          "Couldn't load your account data.", Icons.cloud_off_rounded);
+    }
+    if (_messId == null) {
+      return _stateMessage(
+          "You're not in a mess yet.", Icons.home_work_outlined);
+    }
 
     final children = switch (_tab) {
       0 => _statementTab(),
@@ -312,6 +747,22 @@ class _AccountScreenState extends State<AccountScreen> {
       2 => _rentTab(),
       _ => _utilityTab(),
     };
+
+    return ScrollConfiguration(
+      behavior: ScrollConfiguration.of(context).copyWith(overscroll: false),
+      child: ListView(
+        key: ValueKey(_tab),
+        physics: const ClampingScrollPhysics(),
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.fromLTRB(14, 16, 14, 22),
+        children: children,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return Theme(
       data: buildMessLifeTheme(),
@@ -326,6 +777,7 @@ class _AccountScreenState extends State<AccountScreen> {
           body: Column(
             children: [
               _AccountHeader(
+                messName: _messName,
                 tabs: _tabs,
                 tab: _tab,
                 onTab: (i) => setState(() => _tab = i),
@@ -336,20 +788,7 @@ class _AccountScreenState extends State<AccountScreen> {
                 onNext: _nextMonth,
                 onBack: () => Navigator.of(context).pop(),
               ),
-              Expanded(
-                child: ScrollConfiguration(
-                  behavior: ScrollConfiguration.of(context)
-                      .copyWith(overscroll: false),
-                  child: ListView(
-                    key: ValueKey(_tab), // each tab starts at the top
-                    physics: const ClampingScrollPhysics(),
-                    keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: const EdgeInsets.fromLTRB(14, 16, 14, 22),
-                    children: children,
-                  ),
-                ),
-              ),
+              Expanded(child: _content()),
               if (!keyboardOpen)
                 DashboardBottomNavigation(
                   selectedIndex: 0,
@@ -365,13 +804,14 @@ class _AccountScreenState extends State<AccountScreen> {
   // ───────── Statement tab ─────────
 
   List<Widget> _statementTab() {
-    final deposited = _members.fold(0, (a, m) => a + m.mealDeposit);
-    final totalMeals = _members.fold(0.0, (a, m) => a + m.meals);
-    final fundBalance = (deposited - totalMeals * _mealRate).round();
+    final members = _members;
+    final deposited = members.fold(0, (a, m) => a + m.mealDeposit);
+    final visibleMeals = members.fold(0.0, (a, m) => a + m.meals);
+    final fundBalance = (deposited - visibleMeals * _mealRate).round();
 
-    final settled = _members.where((m) => _balance(m) == 0).length;
-    final inCredit = _members.where((m) => _balance(m) > 0).length;
-    final overdue = _members.where((m) => _balance(m) < 0).length;
+    final settled = members.where((m) => _balance(m) == 0).length;
+    final inCredit = members.where((m) => _balance(m) > 0).length;
+    final overdue = members.where((m) => _balance(m) < 0).length;
 
     return [
       _CardShell(
@@ -411,14 +851,17 @@ class _AccountScreenState extends State<AccountScreen> {
                           ],
                         ),
                       ),
-                      _OverviewChip(value: _num(totalMeals), label: 'MEALS'),
+                      _OverviewChip(value: _num(_messMeals), label: 'MEALS'),
                       const SizedBox(width: 6),
                       _OverviewChip(
-                        value: '৳$_mealRate',
+                        value: '৳${_mealRate.toStringAsFixed(2)}',
                         label: 'RATE',
                       ),
                       const SizedBox(width: 6),
-                      _OverviewChip(value: _taka(_bazarTotal), label: 'BAZAR'),
+                      _OverviewChip(
+                        value: _taka(_bazarTotal.round()),
+                        label: 'BAZAR',
+                      ),
                     ],
                   ),
                 ),
@@ -484,25 +927,25 @@ class _AccountScreenState extends State<AccountScreen> {
         ),
       ),
       const SizedBox(height: 18),
-      _SectionLabel('MEMBER LEDGER', trailing: '${_members.length} members'),
+      _SectionLabel('MEMBER LEDGER', trailing: '${members.length} members'),
       const SizedBox(height: 10),
       _CardShell(
         child: Column(
           children: [
             const _LedgerHeader(),
-            for (var i = 0; i < _members.length; i++) ...[
+            for (var i = 0; i < members.length; i++) ...[
               _LedgerRow(
-                member: _members[i],
+                member: members[i],
                 index: i,
-                due: _due(_members[i]),
-                balance: _balance(_members[i]),
+                due: _due(members[i]),
+                balance: _balance(members[i]),
                 perHead: _perHead,
                 open: _openLedger == i,
                 onToggle: () => setState(
                       () => _openLedger = _openLedger == i ? null : i,
                 ),
               ),
-              if (i < _members.length - 1) const Divider(height: 1),
+              if (i < members.length - 1) const Divider(height: 1),
             ],
           ],
         ),
@@ -513,47 +956,65 @@ class _AccountScreenState extends State<AccountScreen> {
   // ───────── Deposits tab ─────────
 
   List<Widget> _depositsTab() {
+    final members = _members;
+    final history = _history;
+
     return [
-      GestureDetector(
-        onTap: _addDeposit,
-        child: Container(
-          height: 54,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: MessLifeColors.primary,
-            borderRadius: BorderRadius.circular(16),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x330B7A50),
-                blurRadius: 14,
-                offset: Offset(0, 6),
-              ),
-            ],
-          ),
-          child: const Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.add_rounded, size: 20, color: Colors.white),
-              SizedBox(width: 6),
-              Text(
-                'Add Meal Deposit',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w800,
+      if (_isManager) ...[
+        GestureDetector(
+          onTap: _addDeposit,
+          child: Container(
+            height: 54,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: MessLifeColors.primary,
+              borderRadius: BorderRadius.circular(16),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x330B7A50),
+                  blurRadius: 14,
+                  offset: Offset(0, 6),
                 ),
-              ),
-            ],
+              ],
+            ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.add_rounded, size: 20, color: Colors.white),
+                SizedBox(width: 6),
+                Text(
+                  'Add Meal Deposit',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
-      ),
-      const SizedBox(height: 18),
+        const SizedBox(height: 18),
+      ],
       _SectionLabel('DEPOSIT HISTORY — ${_monthLong.toUpperCase()}'),
       const SizedBox(height: 10),
       _CardShell(
-        child: Column(
+        child: history.isEmpty
+            ? const Padding(
+          padding: EdgeInsets.all(20),
+          child: Center(
+            child: Text(
+              'No deposits this month',
+              style: TextStyle(
+                color: MessLifeColors.textSecondary,
+                fontSize: 13,
+              ),
+            ),
+          ),
+        )
+            : Column(
           children: [
-            for (var i = 0; i < _history.length; i++) ...[
+            for (var i = 0; i < history.length; i++) ...[
               Container(
                 constraints: const BoxConstraints(minHeight: 56),
                 alignment: Alignment.center,
@@ -568,20 +1029,20 @@ class _AccountScreenState extends State<AccountScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            _history[i].memberName,
+                            history[i].memberName,
                             style: const TextStyle(
                               color: MessLifeColors.textPrimary,
                               fontSize: 14,
                               fontWeight: FontWeight.w800,
                             ),
                           ),
-                          if (_history[i].note.isNotEmpty) ...[
+                          if (history[i].note.isNotEmpty) ...[
                             const SizedBox(height: 1),
                             Text(
-                              _history[i].note,
+                              history[i].note,
                               style: TextStyle(
-                                color:
-                                _history[i].note.toLowerCase() == 'partial'
+                                color: history[i].note.toLowerCase() ==
+                                    'partial'
                                     ? MessLifeColors.information
                                     : MessLifeColors.textSecondary,
                                 fontSize: 11.5,
@@ -595,16 +1056,18 @@ class _AccountScreenState extends State<AccountScreen> {
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
                         Text(
-                          '+${_taka(_history[i].amount)}',
-                          style: const TextStyle(
-                            color: MessLifeColors.success,
+                          _signedTaka(history[i].amount),
+                          style: TextStyle(
+                            color: history[i].amount < 0
+                                ? MessLifeColors.danger
+                                : MessLifeColors.success,
                             fontSize: 15,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
                         const SizedBox(height: 1),
                         Text(
-                          _history[i].date,
+                          history[i].date,
                           style: const TextStyle(
                             color: MessLifeColors.textSecondary,
                             fontSize: 11,
@@ -615,7 +1078,7 @@ class _AccountScreenState extends State<AccountScreen> {
                   ],
                 ),
               ),
-              if (i < _history.length - 1) const Divider(height: 1),
+              if (i < history.length - 1) const Divider(height: 1),
             ],
           ],
         ),
@@ -626,13 +1089,13 @@ class _AccountScreenState extends State<AccountScreen> {
       _CardShell(
         child: Column(
           children: [
-            for (var i = 0; i < _members.length; i++) ...[
+            for (var i = 0; i < members.length; i++) ...[
               _MealBalanceRow(
-                member: _members[i],
+                member: members[i],
                 index: i,
                 tinted: i.isOdd,
               ),
-              if (i < _members.length - 1) const Divider(height: 1),
+              if (i < members.length - 1) const Divider(height: 1),
             ],
           ],
         ),
@@ -643,10 +1106,11 @@ class _AccountScreenState extends State<AccountScreen> {
   // ───────── Rent tab ─────────
 
   List<Widget> _rentTab() {
-    final total = _members.fold(0, (a, m) => a + m.rent);
+    final members = _members;
+    final total = members.fold(0, (a, m) => a + m.rent);
     final collected =
-    _members.where((m) => m.rentPaid).fold(0, (a, m) => a + m.rent);
-    final paidCount = _members.where((m) => m.rentPaid).length;
+    members.where((m) => m.rentPaid).fold(0, (a, m) => a + m.rent);
+    final paidCount = members.where((m) => m.rentPaid).length;
 
     return [
       _CardShell(
@@ -693,7 +1157,7 @@ class _AccountScreenState extends State<AccountScreen> {
               _ProgressBar(total == 0 ? 0 : collected / total),
               const SizedBox(height: 8),
               Text(
-                '$paidCount/${_members.length} members paid · '
+                '$paidCount/${members.length} members paid · '
                     '${_taka(total - collected)} pending',
                 style: const TextStyle(
                   color: MessLifeColors.textSecondary,
@@ -710,7 +1174,7 @@ class _AccountScreenState extends State<AccountScreen> {
       _CardShell(
         child: Column(
           children: [
-            for (var i = 0; i < _members.length; i++) ...[
+            for (var i = 0; i < members.length; i++) ...[
               Container(
                 color: i.isOdd
                     ? MessLifeColors.alternateSurface
@@ -718,44 +1182,47 @@ class _AccountScreenState extends State<AccountScreen> {
                 padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
                 child: Row(
                   children: [
-                    _Avatar(name: _members[i].fullName, index: i),
+                    _Avatar(name: members[i].fullName, index: i),
                     const SizedBox(width: 10),
                     Expanded(
                       child: _NameBlock(
-                        name: _members[i].fullName,
-                        subtitle: _members[i].rentPaid
-                            ? 'Paid ${_members[i].rentPaidOn}'
+                        name: members[i].fullName,
+                        subtitle: members[i].rentPaid
+                            ? 'Paid ${members[i].rentPaidOn}'
                             : 'Not paid',
                       ),
                     ),
                     Text(
-                      _taka(_members[i].rent),
+                      _taka(members[i].rent),
                       style: const TextStyle(
                         color: MessLifeColors.textPrimary,
                         fontSize: 15,
                         fontWeight: FontWeight.w800,
                       ),
                     ),
-                    GestureDetector(
-                      onTap: () => _editRent(_members[i]),
-                      behavior: HitTestBehavior.opaque,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 6),
-                        child: Icon(
-                          Icons.edit_outlined,
-                          size: 15,
-                          color: MessLifeColors.textSecondary,
+                    if (_isManager)
+                      GestureDetector(
+                        onTap: () => _editRent(members[i]),
+                        behavior: HitTestBehavior.opaque,
+                        child: const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 6),
+                          child: Icon(
+                            Icons.edit_outlined,
+                            size: 15,
+                            color: MessLifeColors.textSecondary,
+                          ),
                         ),
-                      ),
-                    ),
+                      )
+                    else
+                      const SizedBox(width: 8),
                     _StatusPill(
-                      paid: _members[i].rentPaid,
-                      onTap: () => _toggleRent(_members[i]),
+                      paid: members[i].rentPaid,
+                      onTap: _isManager ? () => _toggleRent(members[i]) : null,
                     ),
                   ],
                 ),
               ),
-              if (i < _members.length - 1) const Divider(height: 1),
+              if (i < members.length - 1) const Divider(height: 1),
             ],
           ],
         ),
@@ -766,7 +1233,9 @@ class _AccountScreenState extends State<AccountScreen> {
   // ───────── Utility tab ─────────
 
   List<Widget> _utilityTab() {
-    final paidCount = _members.where((m) => m.utilityPaid).length;
+    final members = _members;
+    final items = _utility;
+    final paidCount = members.where((m) => m.utilityPaid).length;
     final collected = paidCount * _perHead;
 
     return [
@@ -802,7 +1271,7 @@ class _AccountScreenState extends State<AccountScreen> {
                   const SizedBox(height: 2),
                   Text(
                     _published
-                        ? '${_taka(_perHead)}/head · ${_utility.length} categories'
+                        ? '${_taka(_perHead)}/head · ${items.length} categories'
                         : "Members can't see this month's utility yet",
                     style: const TextStyle(
                       color: MessLifeColors.textSecondary,
@@ -812,30 +1281,32 @@ class _AccountScreenState extends State<AccountScreen> {
                 ],
               ),
             ),
-            const SizedBox(width: 8),
-            GestureDetector(
-              onTap: () => setState(() => _published = !_published),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: _published
-                      ? const Color(0xFFF1DEDE)
-                      : MessLifeColors.primary,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(
-                  _published ? 'Unpublish' : 'Publish',
-                  style: TextStyle(
-                    color: _published ? MessLifeColors.danger : Colors.white,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w800,
+            if (_isManager) ...[
+              const SizedBox(width: 8),
+              GestureDetector(
+                onTap: _togglePublish,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _published
+                        ? const Color(0xFFF1DEDE)
+                        : MessLifeColors.primary,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    _published ? 'Unpublish' : 'Publish',
+                    style: TextStyle(
+                      color: _published ? MessLifeColors.danger : Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
               ),
-            ),
+            ],
           ],
         ),
       ),
@@ -845,7 +1316,7 @@ class _AccountScreenState extends State<AccountScreen> {
       _CardShell(
         child: Column(
           children: [
-            for (final item in _utility) ...[
+            for (var i = 0; i < items.length; i++) ...[
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 12, 0),
                 child: SizedBox(
@@ -854,7 +1325,7 @@ class _AccountScreenState extends State<AccountScreen> {
                     children: [
                       Expanded(
                         child: Text(
-                          item.name,
+                          items[i].name,
                           style: const TextStyle(
                             color: MessLifeColors.textPrimary,
                             fontSize: 14.5,
@@ -863,74 +1334,77 @@ class _AccountScreenState extends State<AccountScreen> {
                         ),
                       ),
                       Text(
-                        _taka(item.amount),
+                        _taka(items[i].amount),
                         style: const TextStyle(
                           color: MessLifeColors.textPrimary,
                           fontSize: 15,
                           fontWeight: FontWeight.w800,
                         ),
                       ),
-                      GestureDetector(
-                        onTap: () => _editCategory(item),
-                        behavior: HitTestBehavior.opaque,
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 8),
-                          child: Icon(
-                            Icons.edit_outlined,
-                            size: 15,
-                            color: MessLifeColors.textSecondary,
+                      if (_isManager) ...[
+                        GestureDetector(
+                          onTap: () => _editCategory(i),
+                          behavior: HitTestBehavior.opaque,
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 8),
+                            child: Icon(
+                              Icons.edit_outlined,
+                              size: 15,
+                              color: MessLifeColors.textSecondary,
+                            ),
                           ),
                         ),
-                      ),
-                      GestureDetector(
-                        onTap: () => _deleteCategory(item),
-                        behavior: HitTestBehavior.opaque,
-                        child: Padding(
-                          padding: const EdgeInsets.all(6),
-                          child: Icon(
-                            Icons.close_rounded,
-                            size: 17,
-                            color:
-                            MessLifeColors.danger.withValues(alpha: 0.85),
+                        GestureDetector(
+                          onTap: () => _deleteCategory(i),
+                          behavior: HitTestBehavior.opaque,
+                          child: Padding(
+                            padding: const EdgeInsets.all(6),
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 17,
+                              color:
+                              MessLifeColors.danger.withValues(alpha: 0.85),
+                            ),
                           ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
               ),
               const Divider(height: 1),
             ],
-            InkWell(
-              onTap: _addCategory,
-              child: const SizedBox(
-                width: double.infinity,
-                height: 48,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 16),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.add_rounded,
-                        size: 18,
-                        color: MessLifeColors.primary,
-                      ),
-                      SizedBox(width: 6),
-                      Text(
-                        'Add Category',
-                        style: TextStyle(
+            if (_isManager)
+              InkWell(
+                onTap: _addCategory,
+                child: const SizedBox(
+                  width: double.infinity,
+                  height: 48,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.add_rounded,
+                          size: 18,
                           color: MessLifeColors.primary,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w800,
                         ),
-                      ),
-                    ],
+                        SizedBox(width: 6),
+                        Text(
+                          'Add Category',
+                          style: TextStyle(
+                            color: MessLifeColors.primary,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
             Container(
-              margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              margin: const EdgeInsets.fromLTRB(12, 8, 12, 12),
               decoration: BoxDecoration(
                 gradient: MessLifeColors.headerGradient,
                 borderRadius: BorderRadius.circular(14),
@@ -956,7 +1430,7 @@ class _AccountScreenState extends State<AccountScreen> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '÷ ${_members.length} members',
+                              '÷ $_headCount members',
                               style: const TextStyle(
                                 color: Color(0x8CFFFFFF),
                                 fontSize: 11,
@@ -1008,7 +1482,7 @@ class _AccountScreenState extends State<AccountScreen> {
                 children: [
                   Expanded(
                     child: Text(
-                      '$paidCount/${_members.length} paid · '
+                      '$paidCount/${members.length} paid · '
                           '${_taka(collected)} collected',
                       style: const TextStyle(
                         color: MessLifeColors.textPrimary,
@@ -1018,7 +1492,7 @@ class _AccountScreenState extends State<AccountScreen> {
                     ),
                   ),
                   Text(
-                    '${_taka(collected)}/${_taka(_utilityTotal)}',
+                    '${_taka(collected)}/${_taka(_perHead * members.length)}',
                     style: const TextStyle(
                       color: MessLifeColors.textSecondary,
                       fontSize: 12,
@@ -1028,7 +1502,11 @@ class _AccountScreenState extends State<AccountScreen> {
                 ],
               ),
               const SizedBox(height: 10),
-              _ProgressBar(_utilityTotal == 0 ? 0 : collected / _utilityTotal),
+              _ProgressBar(
+                _perHead * members.length == 0
+                    ? 0
+                    : collected / (_perHead * members.length),
+              ),
             ],
           ),
         ),
@@ -1037,7 +1515,7 @@ class _AccountScreenState extends State<AccountScreen> {
       _CardShell(
         child: Column(
           children: [
-            for (var i = 0; i < _members.length; i++) ...[
+            for (var i = 0; i < members.length; i++) ...[
               Container(
                 color: i.isOdd
                     ? MessLifeColors.alternateSurface
@@ -1045,24 +1523,26 @@ class _AccountScreenState extends State<AccountScreen> {
                 padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
                 child: Row(
                   children: [
-                    _Avatar(name: _members[i].fullName, index: i),
+                    _Avatar(name: members[i].fullName, index: i),
                     const SizedBox(width: 10),
                     Expanded(
                       child: _NameBlock(
-                        name: _members[i].fullName,
-                        subtitle: _members[i].utilityPaid
-                            ? '${_taka(_perHead)} · Paid ${_members[i].utilityPaidOn}'
+                        name: members[i].fullName,
+                        subtitle: members[i].utilityPaid
+                            ? '${_taka(_perHead)} · Paid ${members[i].utilityPaidOn}'
                             : _taka(_perHead),
                       ),
                     ),
                     _StatusPill(
-                      paid: _members[i].utilityPaid,
-                      onTap: () => _toggleUtility(_members[i]),
+                      paid: members[i].utilityPaid,
+                      onTap: _isManager
+                          ? () => _toggleUtility(members[i])
+                          : null,
                     ),
                   ],
                 ),
               ),
-              if (i < _members.length - 1) const Divider(height: 1),
+              if (i < members.length - 1) const Divider(height: 1),
             ],
           ],
         ),
@@ -1078,6 +1558,7 @@ Widget _themed(Widget child) =>
 
 class _AccountHeader extends StatelessWidget {
   const _AccountHeader({
+    required this.messName,
     required this.tabs,
     required this.tab,
     required this.onTab,
@@ -1089,6 +1570,7 @@ class _AccountHeader extends StatelessWidget {
     required this.onBack,
   });
 
+  final String messName;
   final List<String> tabs;
   final int tab;
   final ValueChanged<int> onTab;
@@ -1136,21 +1618,25 @@ class _AccountHeader extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'AL-AMIN MESS',
-                          style: TextStyle(
+                          messName.isEmpty
+                              ? 'MESSLIFE BD'
+                              : messName.toUpperCase(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
                             color: Color(0x8CFFFFFF),
                             fontSize: 10.5,
                             fontWeight: FontWeight.w700,
                             letterSpacing: 0.9,
                           ),
                         ),
-                        SizedBox(height: 1),
-                        Text(
+                        const SizedBox(height: 1),
+                        const Text(
                           'Account',
                           style: TextStyle(
                             color: Colors.white,
@@ -1433,10 +1919,10 @@ class _NameBlock extends StatelessWidget {
 }
 
 class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.paid, required this.onTap});
+  const _StatusPill({required this.paid, this.onTap});
 
   final bool paid;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -1519,12 +2005,16 @@ class _BigFigure extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 4),
-        Text(
-          value,
-          style: TextStyle(
-            color: color,
-            fontSize: size,
-            fontWeight: FontWeight.w900,
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            value,
+            style: TextStyle(
+              color: color,
+              fontSize: size,
+              fontWeight: FontWeight.w900,
+            ),
           ),
         ),
       ],
@@ -1750,14 +2240,17 @@ class _LedgerRow extends StatelessWidget {
                               .withValues(alpha: 0.18),
                         ),
                       ),
-                      child: Text(
-                        _signedTaka(balance),
-                        style: TextStyle(
-                          color: negative
-                              ? MessLifeColors.danger
-                              : MessLifeColors.success,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          _signedTaka(balance),
+                          style: TextStyle(
+                            color: negative
+                                ? MessLifeColors.danger
+                                : MessLifeColors.success,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
                       ),
                     ),
@@ -2067,7 +2560,6 @@ class _NameAmountDialogState extends State<_NameAmountDialog> {
 
 // ───────── Add Meal Deposit bottom sheet ─────────
 
-/// Same height as DashboardBottomNavigation, so the bottom bar stays visible.
 const double _kNavHeight = 72;
 
 Future<T?> _showSheet<T>(BuildContext context, Widget sheet) {
@@ -2077,8 +2569,8 @@ Future<T?> _showSheet<T>(BuildContext context, Widget sheet) {
     barrierLabel: 'Close',
     barrierColor: Colors.transparent,
     transitionDuration: const Duration(milliseconds: 280),
-    pageBuilder: (_, _, _) => sheet,
-    transitionBuilder: (ctx, animation, _, child) {
+    pageBuilder: (context, animation, secondaryAnimation) => sheet,
+    transitionBuilder: (ctx, animation, secondaryAnimation, child) {
       final curved = CurvedAnimation(
         parent: animation,
         curve: Curves.easeOutCubic,
