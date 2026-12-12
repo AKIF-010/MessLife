@@ -5,7 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import '../core/language_controller.dart';
-import '../screens/app_entry.dart';
+import '../screens/home_screen.dart';
 import '../screens/login_screen.dart';
 import '../screens/registration_screen.dart';
 import '../screens/verify_email_screen.dart';
@@ -123,7 +123,7 @@ class AuthFlow {
     }
   }
 
-  /// Replace the current step screen, but never the root route (AppEntry).
+  /// Replace the current step screen, but never the root route.
   static void _go(NavigatorState nav, Route<dynamic> route) {
     if (nav.canPop()) {
       nav.pushReplacement(route);
@@ -144,8 +144,14 @@ class AuthFlow {
       nav.popUntil((r) => r == anchor || r.isFirst);
       completer?.complete(true);
     } else {
-      // Plain login (e.g. after logout): show the dashboard in AppEntry's root.
-      AppEntry.goHome(nav);
+      // Plain login (e.g. after logout): replace the whole stack with a fresh
+      // HomeScreen. It loads the user and shows the dashboard of their mess.
+      // (The side-menu logout removes AppEntry from the stack, so this must not
+      // depend on AppEntry being there.)
+      nav.pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const HomeScreen()),
+            (_) => false,
+      );
     }
   }
 
