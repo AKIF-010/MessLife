@@ -1,6 +1,8 @@
 // File: lib/screens/bazar_screen.dart
+import 'dart:async';
 import 'dart:ui' show PathMetric;
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
 import '../services/auth_service.dart';
@@ -15,7 +17,6 @@ import 'requests_screen.dart';
 
 const _bnDigits = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
 
-/// 7 -> "৭"
 String _bn(Object v) => v
     .toString()
     .split('')
@@ -56,7 +57,8 @@ String _longDate(DateTime d) =>
 bool _sameDay(DateTime a, DateTime b) =>
     a.year == b.year && a.month == b.month && a.day == b.day;
 
-// Pastel avatar colors for members (bg, fg).
+String _dateStr(DateTime d) => '${d.year}-${_two(d.month)}-${_two(d.day)}';
+
 const _pastel = <String, (Color, Color)>{
   'Akif': (Color(0xFFE3E8E6), Color(0xFF2F4A46)),
   'Rakib': (Color(0xFFD2F0EE), Color(0xFF127A78)),
@@ -72,7 +74,6 @@ const _pastelFallback = <(Color, Color)>[
   (Color(0xFFE0F4E6), Color(0xFF217A42)),
 ];
 
-// Solid avatar colors used in the shopping list.
 const _solid = <String, Color>{
   'Akif': Color(0xFF7C3AED),
   'Rakib': Color(0xFF0E96A6),
@@ -109,7 +110,8 @@ String _initial(String name) {
 // ───────── Model ─────────
 
 class _ShopItem {
-  _ShopItem(this.name, this.addedBy, {this.bought = false});
+  _ShopItem(this.id, this.name, this.addedBy, {this.bought = false});
+  final String id;
   final String name;
   final String addedBy;
   bool bought;
@@ -148,19 +150,28 @@ class _BazarScreenState extends State<BazarScreen> {
   int _tab = 0; // 0 = Bazar, 1 = Routine
   String _me = 'You';
 
-  // Shopping list and weekly duty are not stored yet: they start empty
-  // (no made-up names or items).
-  final List<_ShopItem> _list = [];
-  final Map<String, List<String>> _routine = {};
+  String? _boundMess;
+  String? _boundDay;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _messSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _listSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _dutySub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _pastSub;
+  String? _pastKey;
 
-  /// Bazar entries of past months, loaded once per month (current month is live).
-  final Map<String, List<LiveExpense>> _past = {};
-  final Set<String> _loadingPast = {};
+  String _messName = '';
+  List<Map<String, dynamic>> _listDocs = const [];
+  List<Map<String, dynamic>> _dutyDocs = const [];
+  List<_Entry> _pastEntries = const [];
 
   static const _weekdayNames = [
     'Monday', 'Tuesday', 'Wednesday', 'Thursday',
     'Friday', 'Saturday', 'Sunday',
   ];
+  // plan: 0 = Sunday .. 6 = Saturday
+  static const _weekdayIdx = {
+    'Sunday': 0, 'Monday': 1, 'Tuesday': 2, 'Wednesday': 3,
+    'Thursday': 4, 'Friday': 5, 'Saturday': 6,
+  };
 
   String get _todayName => _weekdayNames[DateTime.now().weekday - 1];
 
@@ -170,21 +181,33 @@ class _BazarScreenState extends State<BazarScreen> {
 
   LiveMessState? get _live => LiveMess.instance.state;
 
+  DocumentReference<Map<String, dynamic>>? get _messRef {
+    final live = _live;
+    if (live == null) return null;
+    return FirebaseFirestore.instance.collection('messes').doc(live.messId);
+  }
+
   @override
   void initState() {
     super.initState();
     LiveMess.instance.addListener(_onLive);
     LiveMess.instance.start();
     _loadMe();
+    _syncBindings();
   }
 
   void _onLive() {
+    _syncBindings();
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     LiveMess.instance.removeListener(_onLive);
+    _messSub?.cancel();
+    _listSub?.cancel();
+    _dutySub?.cancel();
+    _pastSub?.cancel();
     super.dispose();
   }
 
@@ -200,12 +223,120 @@ class _BazarScreenState extends State<BazarScreen> {
     if (name.isNotEmpty && mounted) setState(() => _me = name);
   }
 
+  // ── realtime bindings ──
+
+  void _syncBindings() {
+    final live = _live;
+    final ref = _messRef;
+    if (live == null || ref == null) return;
+    final day = _dateStr(DateTime.now());
+    final messChanged = _boundMess != live.messId;
+    if (!messChanged && _boundDay == day) return;
+    _boundMess = live.messId;
+    _boundDay = day;
+
+    // today's shopping list (day change hole auto rebind => purono bought clear)
+    _listSub?.cancel();
+    _listSub = ref
+        .collection('bazar_checklist')
+        .where('target_date', isEqualTo: day)
+        .snapshots()
+        .listen((s) {
+      if (!mounted) return;
+      setState(() => _listDocs = [
+        for (final d in s.docs) {...d.data(), '_id': d.id},
+      ]);
+    }, onError: (_) {});
+
+    if (!messChanged) return;
+
+    _messSub?.cancel();
+    _messSub = ref.snapshots().listen((s) {
+      final n = (s.data()?['mess_name'] as String?)?.trim() ?? '';
+      if (mounted && n != _messName) setState(() => _messName = n);
+    }, onError: (_) {});
+
+    _dutySub?.cancel();
+    _dutySub = ref
+        .collection('bazar_duties')
+        .where('active', isEqualTo: true)
+        .snapshots()
+        .listen((s) {
+      if (!mounted) return;
+      setState(() => _dutyDocs = [for (final d in s.docs) d.data()]);
+    }, onError: (_) {});
+
+    _pastSub?.cancel();
+    _pastKey = null;
+    _pastEntries = const [];
+    _loadPast(_viewMonth);
+  }
+
+  String _nameOfUid(String uid) {
+    final live = _live;
+    if (live == null) return '';
+    for (final m in live.members) {
+      if (m.uid == uid) return m.name;
+    }
+    return '';
+  }
+
   // ── derived data ──
+
+  List<_ShopItem> get _list {
+    final docs = [..._listDocs]..sort((a, b) =>
+        ((b['sort_order'] as num?) ?? 0)
+            .compareTo((a['sort_order'] as num?) ?? 0));
+    return [
+      for (final d in docs)
+        _ShopItem(
+          d['_id'] as String,
+          '${d['text'] ?? ''}',
+              () {
+            final n = _nameOfUid('${d['added_by'] ?? ''}');
+            return n.isEmpty ? _me : n;
+          }(),
+          bought: d['checked'] == true,
+        ),
+    ];
+  }
 
   int get _left => _list.where((i) => !i.bought).length;
 
-  /// Months the pager can show: creation month .. current month. A mess
-  /// created this month has exactly one month, so nothing older can appear.
+  List<String> _dutyNames(List ids) => [
+    for (final id in ids)
+      if (_nameOfUid('$id').isNotEmpty) _nameOfUid('$id'),
+  ];
+
+  List<String> _dutyFor(DateTime day) {
+    final ds = _dateStr(day);
+    final wd = day.weekday % 7;
+    List? over;
+    List? weekly;
+    for (final d in _dutyDocs) {
+      if (d['active'] == false) continue;
+      if (d['schedule_type'] == 'date_override' && d['date'] == ds) {
+        over = d['member_ids'] as List?;
+      } else if (d['schedule_type'] == 'weekly' &&
+          (d['weekday'] as num?)?.toInt() == wd) {
+        weekly = d['member_ids'] as List?;
+      }
+    }
+    return _dutyNames(over ?? weekly ?? const []);
+  }
+
+  Map<String, List<String>> get _routineMap => {
+    for (final e in _weekdayIdx.entries)
+      e.key: _dutyNames([
+        for (final d in _dutyDocs)
+          if (d['active'] != false &&
+              d['schedule_type'] == 'weekly' &&
+              (d['weekday'] as num?)?.toInt() == e.value)
+            ...((d['member_ids'] as List?) ?? const []),
+      ]),
+  };
+
+  /// Months the pager can show: creation month .. current month.
   List<DateTime> get _months {
     final live = _live;
     final now = DateTime.now();
@@ -228,43 +359,114 @@ class _BazarScreenState extends State<BazarScreen> {
         : [for (final l in e.lines) _Line(l.name, l.qty, l.price)],
   );
 
+  static String _qtyOf(Map i) {
+    final q = i['qty'];
+    if (q != null && '$q'.isNotEmpty) return '$q';
+    final n = i['quantity'];
+    if (n == null) return '';
+    final u = '${i['unit'] ?? ''}';
+    final ns = n is num && n % 1 == 0 ? '${n.toInt()}' : '$n';
+    return '$ns $u'.trim();
+  }
+
+  _Entry? _entryFromDoc(Map<String, dynamic> d) {
+    if (d['is_deleted'] == true) return null;
+    final date = DateTime.tryParse('${d['date'] ?? ''}');
+    if (date == null) return null;
+    final amount = (d['amount'] as num?)?.round() ?? 0;
+    final lines = [
+      for (final i in (d['items'] as List?) ?? const [])
+        if (i is Map)
+          _Line(
+            '${i['display_name'] ?? i['name'] ?? 'Bazar'}',
+            _qtyOf(i),
+            (i['price'] as num?)?.round() ?? 0,
+          ),
+    ];
+    return _Entry(
+      date: DateTime(date.year, date.month, date.day),
+      members: [for (final n in (d['buyer_names'] as List?) ?? const []) '$n'],
+      lines: lines.isEmpty ? [_Line('Bazar', '', amount)] : lines,
+    );
+  }
+
   List<_Entry> get _monthEntries {
     final live = _live;
     if (live == null) return const [];
     final isCurrent = _viewMonth.year == live.monthStart.year &&
         _viewMonth.month == live.monthStart.month;
     final source = isCurrent
-        ? live.expenses
-        : (_past[liveMonthKey(_viewMonth)] ?? const <LiveExpense>[]);
-    return [
-      for (final e in source)
+        ? [
+      for (final e in live.expenses)
         if (e.status == 'approved') _toEntry(e),
-    ]..sort((a, b) => b.date.compareTo(a.date));
+    ]
+        : [..._pastEntries];
+    source.sort((a, b) => b.date.compareTo(a.date));
+    return source;
   }
 
-  Future<void> _loadPast(DateTime month) async {
-    final key = liveMonthKey(month);
+  void _loadPast(DateTime month) {
     final live = _live;
     if (live == null) return;
-    final isCurrent =
-        month.year == live.monthStart.year && month.month == live.monthStart.month;
-    if (isCurrent || _past.containsKey(key) || _loadingPast.contains(key)) {
+    final isCurrent = month.year == live.monthStart.year &&
+        month.month == live.monthStart.month;
+    if (isCurrent) {
+      _pastSub?.cancel();
+      _pastSub = null;
+      _pastKey = null;
+      _pastEntries = const [];
       return;
     }
-    _loadingPast.add(key);
-    try {
-      final list = await LiveMess.instance.loadPastExpenses(month);
-      if (mounted) setState(() => _past[key] = list);
-    } catch (_) {
-      // leave empty; the pager still works
-    } finally {
-      _loadingPast.remove(key);
-    }
+    final key = liveMonthKey(month);
+    if (_pastKey == key) return;
+    _pastSub?.cancel();
+    _pastKey = key;
+    _pastEntries = const [];
+    _pastSub = FirebaseFirestore.instance
+        .collection('messes')
+        .doc(live.messId)
+        .collection('months')
+        .doc(key)
+        .collection('expenses')
+        .where('status', isEqualTo: 'approved')
+        .snapshots()
+        .listen((s) {
+      if (!mounted || _pastKey != key) return;
+      final list = <_Entry>[];
+      for (final d in s.docs) {
+        final e = _entryFromDoc(d.data());
+        if (e != null) list.add(e);
+      }
+      setState(() => _pastEntries = list);
+    }, onError: (_) {});
   }
 
   // ── actions ──
 
-  void _toggle(_ShopItem item) => setState(() => item.bought = !item.bought);
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _toggle(_ShopItem item) async {
+    final ref = _messRef;
+    final uid = AuthService.instance.currentUser?.uid;
+    if (ref == null || uid == null) return;
+    final now = DateTime.now().toUtc().toIso8601String();
+    final next = !item.bought;
+    try {
+      await ref.collection('bazar_checklist').doc(item.id).update({
+        'checked': next,
+        'checked_at': next ? now : null,
+        'checked_by': next ? uid : null,
+        'updated_at': now,
+      });
+    } catch (e) {
+      _toast("Couldn't update: $e");
+    }
+  }
 
   Future<void> _addListItem() async {
     final name = await showModalBottomSheet<String>(
@@ -273,8 +475,60 @@ class _BazarScreenState extends State<BazarScreen> {
       backgroundColor: Colors.transparent,
       builder: (_) => const _AddItemSheet(),
     );
-    if (name == null || name.trim().isEmpty || !mounted) return;
-    setState(() => _list.insert(0, _ShopItem(name.trim(), _me)));
+    final ref = _messRef;
+    final uid = AuthService.instance.currentUser?.uid;
+    if (name == null || name.trim().isEmpty || ref == null || uid == null) {
+      return;
+    }
+    final nowDt = DateTime.now();
+    final now = nowDt.toUtc().toIso8601String();
+    try {
+      await ref.collection('bazar_checklist').add({
+        'text': name.trim(),
+        'added_by': uid,
+        'assigned_to': <String>[],
+        'checked': false,
+        'target_date': _dateStr(nowDt),
+        'sort_order': nowDt.millisecondsSinceEpoch.toDouble(),
+        'created_at': now,
+        'updated_at': now,
+      });
+    } catch (e) {
+      _toast("Couldn't add: $e");
+    }
+  }
+
+  Future<void> _editDuty(String day) async {
+    final live = _live;
+    final ref = _messRef;
+    if (live == null || ref == null || !live.iAmManager) return;
+    final wd = _weekdayIdx[day]!;
+    final initial = _routineMap[day] ?? const <String>[];
+    final picked = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _DutySheet(day: day, initial: initial),
+    );
+    if (picked == null) return;
+    final uids = <String>[
+      for (final n in picked)
+        for (final m in live.members)
+          if (m.name == n) m.uid,
+    ];
+    final now = DateTime.now().toUtc().toIso8601String();
+    try {
+      await ref.collection('bazar_duties').doc('weekly_$wd').set({
+        'schedule_type': 'weekly',
+        'weekday': wd.toDouble(),
+        'member_ids': uids,
+        'active': true,
+        'created_at': now,
+        'updated_at': now,
+      }, SetOptions(merge: true));
+    } catch (e) {
+      _toast("Couldn't save: $e");
+    }
   }
 
   Future<void> _addEntry() async {
@@ -306,22 +560,10 @@ class _BazarScreenState extends State<BazarScreen> {
       });
       _loadPast(_viewMonth);
       final pending = live.requireApproval && !live.iAmManager;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: Text(pending
-                ? 'অনুমোদনের জন্য পাঠানো হয়েছে'
-                : 'বাজার এন্ট্রি সেভ হয়েছে'),
-          ),
-        );
+      _toast(
+          pending ? 'অনুমোদনের জন্য পাঠানো হয়েছে' : 'বাজার এন্ট্রি সেভ হয়েছে');
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(content: Text("Couldn't save: ${e is ArgumentError ? e.message : e}")),
-        );
+      _toast("Couldn't save: ${e is ArgumentError ? e.message : e}");
     }
   }
 
@@ -360,15 +602,26 @@ class _BazarScreenState extends State<BazarScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final live = _live;
     return Scaffold(
       backgroundColor: MessLifeColors.background,
       body: Column(
         children: [
-          _Header(tab: _tab, onTab: (i) => setState(() => _tab = i)),
+          _Header(
+            tab: _tab,
+            onTab: (i) => setState(() => _tab = i),
+            messName: _messName,
+            isManager: live?.iAmManager ?? false,
+          ),
           Expanded(
             child: _tab == 0
                 ? _bazarTab()
-                : _RoutineTab(routine: _routine, today: _todayName),
+                : _RoutineTab(
+              routine: _routineMap,
+              today: _todayName,
+              canEdit: live?.iAmManager ?? false,
+              onEdit: _editDuty,
+            ),
           ),
           DashboardBottomNavigation(selectedIndex: 4, onSelected: _onNav),
         ],
@@ -391,7 +644,7 @@ class _BazarScreenState extends State<BazarScreen> {
         _ShoppingListCard(
           items: _list,
           left: _left,
-          duty: _routine[_todayName] ?? const [],
+          duty: _dutyFor(now),
           onToggle: _toggle,
           onAdd: _addListItem,
         ),
@@ -456,7 +709,9 @@ class _BazarScreenState extends State<BazarScreen> {
           entries: entries,
           expanded: _expanded,
           onToggle: (i) => setState(
-                () => _expanded.contains(i) ? _expanded.remove(i) : _expanded.add(i),
+                () => _expanded.contains(i)
+                ? _expanded.remove(i)
+                : _expanded.add(i),
           ),
         ),
         const SizedBox(height: 14),
@@ -469,9 +724,16 @@ class _BazarScreenState extends State<BazarScreen> {
 // ───────── Header ─────────
 
 class _Header extends StatelessWidget {
-  const _Header({required this.tab, required this.onTab});
+  const _Header({
+    required this.tab,
+    required this.onTab,
+    required this.messName,
+    required this.isManager,
+  });
   final int tab;
   final ValueChanged<int> onTab;
+  final String messName;
+  final bool isManager;
 
   @override
   Widget build(BuildContext context) {
@@ -519,21 +781,23 @@ class _Header extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 14),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'AL-AMIN MESS',
-                          style: TextStyle(
+                          messName.toUpperCase(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
                             fontSize: 11,
                             letterSpacing: 1.1,
                             fontWeight: FontWeight.w700,
                             color: Color(0xFF9DB8BD),
                           ),
                         ),
-                        SizedBox(height: 2),
-                        Text(
+                        const SizedBox(height: 2),
+                        const Text(
                           'বাজার / Shopping',
                           style: TextStyle(
                             fontSize: 21,
@@ -544,27 +808,28 @@ class _Header extends StatelessWidget {
                       ],
                     ),
                   ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF5C542).withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(
-                        color: const Color(0xFFF5C542).withValues(alpha: 0.6),
+                  if (isManager)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF5C542).withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: const Color(0xFFF5C542).withValues(alpha: 0.6),
+                        ),
+                      ),
+                      child: const Text(
+                        'Manager',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFF5C542),
+                        ),
                       ),
                     ),
-                    child: const Text(
-                      'Manager',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFFF5C542),
-                      ),
-                    ),
-                  ),
                 ],
               ),
               const SizedBox(height: 14),
@@ -640,11 +905,20 @@ class _SegTab extends StatelessWidget {
   }
 }
 
+// ───────── Routine tab ─────────
+
 class _RoutineTab extends StatelessWidget {
-  const _RoutineTab({required this.routine, required this.today});
+  const _RoutineTab({
+    required this.routine,
+    required this.today,
+    required this.canEdit,
+    required this.onEdit,
+  });
 
   final Map<String, List<String>> routine;
   final String today;
+  final bool canEdit;
+  final ValueChanged<String> onEdit;
 
   static const _days = [
     'Saturday', 'Sunday', 'Monday', 'Tuesday',
@@ -678,56 +952,82 @@ class _RoutineTab extends StatelessWidget {
                   gradient: MessLifeColors.headerGradient,
                 ),
                 padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-                child: const Text(
-                  'সাপ্তাহিক বাজার রুটিন',
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w800,
-                    color: Colors.white,
-                  ),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'সাপ্তাহিক বাজার রুটিন',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    if (canEdit)
+                      const Text(
+                        'tap to edit',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFFB7D3D6),
+                        ),
+                      ),
+                  ],
                 ),
               ),
               for (var i = 0; i < _days.length; i++)
-                Container(
-                  width: double.infinity,
-                  padding:
-                  const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-                  decoration: BoxDecoration(
-                    color: _days[i] == today
-                        ? MessLifeColors.mintTint
-                        : Colors.white,
-                    border: i == 0
-                        ? null
-                        : const Border(
-                      top: BorderSide(color: MessLifeColors.paleGreen),
+                InkWell(
+                  onTap: canEdit ? () => onEdit(_days[i]) : null,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: _days[i] == today
+                          ? MessLifeColors.mintTint
+                          : Colors.white,
+                      border: i == 0
+                          ? null
+                          : const Border(
+                        top: BorderSide(color: MessLifeColors.paleGreen),
+                      ),
                     ),
-                  ),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 96,
-                        child: Text(
-                          _days[i],
-                          style: TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: _days[i] == today
-                                ? FontWeight.w800
-                                : FontWeight.w500,
-                            color: MessLifeColors.textSecondary,
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 96,
+                          child: Text(
+                            _days[i],
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: _days[i] == today
+                                  ? FontWeight.w800
+                                  : FontWeight.w500,
+                              color: MessLifeColors.textSecondary,
+                            ),
                           ),
                         ),
-                      ),
-                      Expanded(
-                        child: Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final n in routine[_days[i]] ?? const <String>[])
-                              _NameChip(name: n),
-                          ],
+                        Expanded(
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final n
+                              in routine[_days[i]] ?? const <String>[])
+                                _NameChip(name: n),
+                              if ((routine[_days[i]] ?? const <String>[])
+                                  .isEmpty)
+                                const Text(
+                                  '—',
+                                  style: TextStyle(
+                                    color: MessLifeColors.textSecondary,
+                                  ),
+                                ),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
             ],
@@ -763,6 +1063,77 @@ class _NameChip extends StatelessWidget {
   }
 }
 
+class _DutySheet extends StatefulWidget {
+  const _DutySheet({required this.day, required this.initial});
+  final String day;
+  final List<String> initial;
+
+  @override
+  State<_DutySheet> createState() => _DutySheetState();
+}
+
+class _DutySheetState extends State<_DutySheet> {
+  late final Set<String> _picked = {...widget.initial};
+
+  @override
+  Widget build(BuildContext context) {
+    return _SheetFrame(
+      title: '${widget.day} duty',
+      child: Column(
+        children: [
+          for (final m in _allMembers)
+            InkWell(
+              onTap: () => setState(() {
+                _picked.contains(m) ? _picked.remove(m) : _picked.add(m);
+              }),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: [
+                    _SquareAvatar(name: m, size: 32),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        m,
+                        style: const TextStyle(
+                          fontSize: 14.5,
+                          color: MessLifeColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (_picked.contains(m))
+                      const Icon(Icons.check_circle_rounded,
+                          color: MessLifeColors.primary, size: 22),
+                  ],
+                ),
+              ),
+            ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            height: 50,
+            child: ElevatedButton(
+              onPressed: () => Navigator.of(context)
+                  .pop(_allMembers.where(_picked.contains).toList()),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: MessLifeColors.primary,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              child: const Text(
+                'Save',
+                style: TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 // ───────── Today's shopping list ─────────
 
 class _ShoppingListCard extends StatelessWidget {
@@ -776,7 +1147,7 @@ class _ShoppingListCard extends StatelessWidget {
 
   final List<_ShopItem> items;
   final int left;
-  final List<String> duty; // today's bazar duty members (full names)
+  final List<String> duty;
   final ValueChanged<_ShopItem> onToggle;
   final VoidCallback onAdd;
 
@@ -801,7 +1172,6 @@ class _ShoppingListCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: Column(
         children: [
-          // dark header
           Container(
             width: double.infinity,
             padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
@@ -869,8 +1239,6 @@ class _ShoppingListCard extends StatelessWidget {
               ],
             ),
           ),
-
-          // duty row
           Container(
             width: double.infinity,
             color: MessLifeColors.paleGreen,
@@ -932,7 +1300,6 @@ class _ShoppingListCard extends StatelessWidget {
             ),
           ),
           const Divider(height: 1, color: MessLifeColors.border),
-
           if (items.isEmpty)
             const Padding(
               padding: EdgeInsets.all(24),
@@ -942,18 +1309,17 @@ class _ShoppingListCard extends StatelessWidget {
               ),
             ),
           for (var i = 0; i < todo.length; i++) ...[
-            if (i > 0) const Divider(height: 1, color: MessLifeColors.paleGreen),
+            if (i > 0)
+              const Divider(height: 1, color: MessLifeColors.paleGreen),
             _ItemRow(item: todo[i], onTap: () => onToggle(todo[i])),
           ],
           if (done.isNotEmpty) ...[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 12, 16, 6),
               child: Row(
                 children: [
-                  const Expanded(
-                    child: Divider(color: MessLifeColors.border),
-                  ),
-                  const Padding(
+                  Expanded(child: Divider(color: MessLifeColors.border)),
+                  Padding(
                     padding: EdgeInsets.symmetric(horizontal: 10),
                     child: Text(
                       'BOUGHT · clears tomorrow',
@@ -965,9 +1331,7 @@ class _ShoppingListCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  const Expanded(
-                    child: Divider(color: MessLifeColors.border),
-                  ),
+                  Expanded(child: Divider(color: MessLifeColors.border)),
                 ],
               ),
             ),
@@ -1026,8 +1390,7 @@ class _ItemRow extends StatelessWidget {
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
                         color: MessLifeColors.textPrimary,
-                        decoration:
-                        done ? TextDecoration.lineThrough : null,
+                        decoration: done ? TextDecoration.lineThrough : null,
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -1080,7 +1443,6 @@ class _CircleAvatar extends StatelessWidget {
   }
 }
 
-/// Rounded-square pastel avatar used in tables and logs.
 class _SquareAvatar extends StatelessWidget {
   const _SquareAvatar({required this.name, this.size = 26});
   final String name;
@@ -1185,9 +1547,7 @@ class _MonthPager extends StatelessWidget {
         child: Icon(
           i,
           size: 18,
-          color: on
-              ? MessLifeColors.textSecondary
-              : MessLifeColors.border,
+          color: on ? MessLifeColors.textSecondary : MessLifeColors.border,
         ),
       ),
     );
@@ -1652,7 +2012,7 @@ class _Overlapped extends StatelessWidget {
     const size = 30.0;
     const step = 20.0;
     return SizedBox(
-      width: size + step * (shown.length - 1),
+      width: shown.isEmpty ? size : size + step * (shown.length - 1),
       height: size,
       child: Stack(
         children: [
@@ -1746,7 +2106,7 @@ class _BottomStats extends StatelessWidget {
   }
 }
 
-// ───────── Add shopping-list item sheet ─────────
+// ───────── Sheets ─────────
 
 class _SheetFrame extends StatelessWidget {
   const _SheetFrame({required this.title, required this.child});
@@ -1951,8 +2311,8 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
     final d = await showDatePicker(
       context: context,
       initialDate: _date,
-      firstDate: LiveMess.instance.state?.firstMonth ??
-          DateTime(now.year, now.month),
+      firstDate:
+      LiveMess.instance.state?.firstMonth ?? DateTime(now.year, now.month),
       lastDate: DateTime(now.year, now.month, now.day),
     );
     if (d != null) setState(() => _date = d);
@@ -1984,10 +2344,8 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
   @override
   Widget build(BuildContext context) {
     final isToday = _sameDay(_date, DateTime.now());
-    final pickedText = _allMembers
-        .where(_picked.contains)
-        .map(_first)
-        .join(', ');
+    final pickedText =
+    _allMembers.where(_picked.contains).map(_first).join(', ');
 
     return _SheetFrame(
       title: 'বাজার এন্ট্রি',
@@ -2044,7 +2402,6 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
             ),
           ),
           const SizedBox(height: 14),
-
           const _Label('সদস্য'),
           GestureDetector(
             onTap: () => setState(() => _memberOpen = !_memberOpen),
@@ -2115,12 +2472,13 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
                 children: [
                   for (var i = 0; i < _allMembers.length; i++) ...[
                     if (i > 0)
-                      const Divider(
-                          height: 1, color: MessLifeColors.paleGreen),
+                      const Divider(height: 1, color: MessLifeColors.paleGreen),
                     InkWell(
                       onTap: () => setState(() {
                         final m = _allMembers[i];
-                        _picked.contains(m) ? _picked.remove(m) : _picked.add(m);
+                        _picked.contains(m)
+                            ? _picked.remove(m)
+                            : _picked.add(m);
                       }),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
@@ -2152,10 +2510,9 @@ class _AddEntrySheetState extends State<_AddEntrySheet> {
               ),
             ),
           const SizedBox(height: 16),
-
           const _Label('পণ্য তালিকা'),
-          Row(
-            children: const [
+          const Row(
+            children: [
               Expanded(flex: 5, child: _MiniLabel('পণ্যের নাম')),
               SizedBox(width: 8),
               Expanded(flex: 3, child: _MiniLabel('পরিমাণ')),
