@@ -11,4 +11,9 @@ class SessionFlags {
 
   static Future<void> markSignedIn() async =>
       (await SharedPreferences.getInstance()).setBool(_key, true);
+
+  /// After the account is deleted this device behaves like a fresh install,
+  /// so the guest dashboard shows again instead of the login screen.
+  static Future<void> clear() async =>
+      (await SharedPreferences.getInstance()).remove(_key);
 }

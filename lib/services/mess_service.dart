@@ -584,6 +584,26 @@ class MessService {
     }
   }
 
+  /// Call when the app opens. If users/{uid}.current_mess_id points to a mess
+  /// whose member document no longer exists (the admin deleted the mess), the
+  /// pointer is cleared. Returns true when the user really is in a mess.
+  Future<bool> verifyCurrentMess(String uid) async {
+    final userRef = _db.user(uid);
+    final u = (await userRef.get()).data();
+    final id = (u?['current_mess_id'] as String?) ?? '';
+    if (id.isEmpty) return false;
+
+    final me = await _db.members(id).doc(uid).get();
+    if (me.exists) return true;
+
+    final joined = [
+      for (final e in (u?['joined_messes'] as List? ?? const []))
+        if (!(e is Map && e['mess_id'] == id)) e,
+    ];
+    await userRef.update({'current_mess_id': null, 'joined_messes': joined});
+    return false;
+  }
+
   /// Live list of the mess's rooms and seats (messes/{id}/rooms), as created by
   /// the wizard. Rooms / seats / rent screens should read from here.
   Stream<List<RoomInfo>> watchRooms(String messId) {

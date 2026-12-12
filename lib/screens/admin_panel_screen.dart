@@ -1019,6 +1019,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                 label: 'UTILITY',
                 value: '$_utilPaidCount/$n',
                 caption: 'paid',
+                // UI: Figma uses the brighter green for this card.
+                valueColor: const Color(0xFF16A870),
               ),
             ),
             const SizedBox(width: 10),
@@ -1042,54 +1044,62 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
               Container(
                 decoration:
                 const BoxDecoration(gradient: MessLifeColors.headerGradient),
-                padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 40,
-                      height: 40,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(Icons.bolt_outlined,
-                          color: Colors.white, size: 22),
-                    ),
-                    const SizedBox(width: 12),
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'MESS-WIDE BILLING',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              letterSpacing: 0.8,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFF9DB8BD),
+                // UI: decorative rings like the other gradient surfaces.
+                child: RingsOverlay(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.16),
                             ),
                           ),
-                          SizedBox(height: 2),
-                          Text(
-                            'Set Utility for All Members',
-                            style: TextStyle(
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w800,
-                              color: Colors.white,
-                            ),
+                          child: const Icon(Icons.bolt_outlined,
+                              color: Colors.white, size: 22),
+                        ),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'MESS-WIDE BILLING',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  letterSpacing: 0.8,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF9DB8BD),
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                'Set Utility for All Members',
+                                style: TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
+                        ),
+                        Text(
+                          '$n members',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: MessLifeColors.mint,
+                          ),
+                        ),
+                      ],
                     ),
-                    Text(
-                      '$n members',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: MessLifeColors.mint,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
               Padding(
@@ -1289,7 +1299,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
               for (var i = 0; i < deposits.length; i++) ...[
                 if (i > 0)
                   const Divider(
-                      height: 1, color: MessLifeColors.paleGreen),
+                      height: 1, color: MessLifeColors.border),
                 _DepositRow(deposit: deposits[i]),
               ],
             ],
@@ -1378,7 +1388,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
             ),
           ),
         ),
-        _SectionLabel('Active Dues (${active.length})'),
+        _SectionLabel('Active Dues (${active.length})', strong: true),
         if (active.isEmpty)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 24),
@@ -1396,7 +1406,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
             onWaive: _isAdmin ? () => _waiveDue(d) : null,
           ),
         if (resolved.isNotEmpty) ...[
-          _SectionLabel('Resolved (${resolved.length})'),
+          _SectionLabel('Resolved (${resolved.length})', strong: true),
           for (final d in resolved)
             _DueCard(due: d, onResolve: null, onWaive: null),
         ],
@@ -1455,7 +1465,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
         const SizedBox(height: 14),
         Container(
           decoration: _cardDecoration(),
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1470,7 +1480,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
               const SizedBox(height: 4),
               for (var i = 0; i < checks.length; i++) ...[
                 if (i > 0)
-                  const Divider(height: 1, color: MessLifeColors.paleGreen),
+                  const Divider(height: 1, color: MessLifeColors.border),
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 12),
                   child: Row(
@@ -1529,7 +1539,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                   color: const Color(0xFF16A870)),
               _SummaryRow('Deposit জমা', _taka(_depositTotal)),
               _SummaryRow('বকেয়া', _taka(_activeDueTotal),
-                  color: MessLifeColors.danger, last: true),
+                  color: MessLifeColors.danger),
             ],
           ),
         ),
@@ -1598,18 +1608,23 @@ BoxDecoration _cardDecoration() => BoxDecoration(
 );
 
 class _SectionLabel extends StatelessWidget {
-  const _SectionLabel(this.text);
+  const _SectionLabel(this.text, {this.strong = false});
   final String text;
+
+  /// Darker, bolder variant used by the Dues tab.
+  final bool strong;
 
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
     child: Text(
       text,
-      style: const TextStyle(
+      style: TextStyle(
         fontSize: 12.5,
-        fontWeight: FontWeight.w700,
-        color: MessLifeColors.textSecondary,
+        fontWeight: strong ? FontWeight.w800 : FontWeight.w700,
+        color: strong
+            ? MessLifeColors.textPrimary
+            : MessLifeColors.textSecondary,
       ),
     ),
   );
@@ -1649,10 +1664,12 @@ class _StatCard extends StatelessWidget {
     required this.label,
     required this.value,
     required this.caption,
+    this.valueColor = MessLifeColors.primary,
   });
   final String label;
   final String value;
   final String caption;
+  final Color valueColor;
 
   @override
   Widget build(BuildContext context) {
@@ -1679,10 +1696,10 @@ class _StatCard extends StatelessWidget {
             alignment: Alignment.centerLeft,
             child: Text(
               value,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 21,
                 fontWeight: FontWeight.w800,
-                color: MessLifeColors.primary,
+                color: valueColor,
               ),
             ),
           ),
@@ -1701,21 +1718,19 @@ class _StatCard extends StatelessWidget {
 }
 
 class _SummaryRow extends StatelessWidget {
-  const _SummaryRow(this.label, this.value, {this.color, this.last = false});
+  const _SummaryRow(this.label, this.value, {this.color});
   final String label;
   final String value;
   final Color? color;
-  final bool last;
 
   @override
   Widget build(BuildContext context) {
+    // UI: Figma draws a divider under every row, including the last one.
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 12),
-      decoration: BoxDecoration(
-        border: last
-            ? null
-            : const Border(
-          bottom: BorderSide(color: MessLifeColors.paleGreen),
+      decoration: const BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: MessLifeColors.border),
         ),
       ),
       child: Row(
@@ -1918,8 +1933,11 @@ class _SegTab extends StatelessWidget {
             color: selected ? const Color(0xFFEEF2F4) : Colors.transparent,
             borderRadius: BorderRadius.circular(12),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+          // UI: the badge sits at the top-right corner of the label
+          // (superscript style, as in Figma) instead of inline.
+          child: Stack(
+            clipBehavior: Clip.none,
+            alignment: Alignment.center,
             children: [
               Text(
                 label,
@@ -1931,27 +1949,30 @@ class _SegTab extends StatelessWidget {
                       : const Color(0xFFC3D6D8),
                 ),
               ),
-              if (badge > 0) ...[
-                const SizedBox(width: 6),
-                Container(
-                  constraints: const BoxConstraints(minWidth: 17),
-                  height: 17,
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: MessLifeColors.danger,
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Text(
-                    '$badge',
-                    style: const TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w800,
-                      color: Colors.white,
+              if (badge > 0)
+                Positioned(
+                  top: -8,
+                  right: -20,
+                  child: Container(
+                    constraints: const BoxConstraints(minWidth: 16),
+                    height: 16,
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: MessLifeColors.danger,
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Text(
+                      '$badge',
+                      style: const TextStyle(
+                        fontSize: 9.5,
+                        height: 1,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                      ),
                     ),
                   ),
                 ),
-              ],
             ],
           ),
         ),
@@ -2126,6 +2147,7 @@ class _MemberCard extends StatelessWidget {
                                 : Icons.cancel_outlined,
                             label: m.rentPaid ? 'Rent Paid' : 'Rent Unpaid',
                             ok: m.rentPaid,
+                            divider: false,
                             onTap: onRent,
                           ),
                         ),
@@ -2144,6 +2166,7 @@ class _MemberCard extends StatelessWidget {
                             icon: Icons.add_rounded,
                             label: 'Deposit',
                             ok: true,
+                            strong: true,
                             onTap: onDeposit,
                           ),
                         ),
@@ -2232,22 +2255,37 @@ class _ActionCell extends StatelessWidget {
     required this.label,
     required this.ok,
     required this.onTap,
+    this.strong = false,
+    this.divider = true,
   });
   final IconData icon;
   final String label;
   final bool ok;
   final VoidCallback onTap;
 
+  /// Slightly deeper green (used by the "+ Deposit" cell).
+  final bool strong;
+
+  /// Thin separator on the left edge (hidden on the first cell).
+  final bool divider;
+
   @override
   Widget build(BuildContext context) {
     final fg = ok ? MessLifeColors.primary : MessLifeColors.danger;
+    final bg = !ok
+        ? MessLifeColors.dangerBackground
+        : strong
+        ? MessLifeColors.paleGreen
+        : MessLifeColors.mintTint;
+    final line = MessLifeColors.border.withValues(alpha: 0.7);
     return InkWell(
       onTap: onTap,
       child: Container(
         decoration: BoxDecoration(
-          color: ok ? MessLifeColors.paleGreen : MessLifeColors.dangerBackground,
-          border: const Border(
-            left: BorderSide(color: Colors.white, width: 1),
+          color: bg,
+          border: Border(
+            top: BorderSide(color: line),
+            left: divider ? BorderSide(color: line) : BorderSide.none,
           ),
         ),
         child: Row(
@@ -2430,7 +2468,12 @@ class _DueCard extends StatelessWidget {
                             if (!done && onResolve != null)
                               Material(
                                 color: MessLifeColors.paleGreen,
-                                borderRadius: BorderRadius.circular(8),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                  side: const BorderSide(
+                                    color: MessLifeColors.border,
+                                  ),
+                                ),
                                 child: InkWell(
                                   borderRadius: BorderRadius.circular(8),
                                   onTap: onResolve,
@@ -2465,7 +2508,12 @@ class _DueCard extends StatelessWidget {
                               const SizedBox(width: 8),
                               Material(
                                 color: const Color(0xFFEEF2F4),
-                                borderRadius: BorderRadius.circular(8),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                  side: const BorderSide(
+                                    color: Color(0xFFD5DEE3),
+                                  ),
+                                ),
                                 child: InkWell(
                                   borderRadius: BorderRadius.circular(8),
                                   onTap: onWaive,
