@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'dashboard_screen.dart';
 
 // ---------------------------------------------------------------------------
-// Model
+// Model (filled from Firestore by ArchiveScreen)
 // ---------------------------------------------------------------------------
 
 class ReportMember {
@@ -13,15 +13,22 @@ class ReportMember {
     required this.fullName,
     required this.meals,
     required this.paid,
+    required this.cost,
+    required this.balance,
     this.isYou = false,
   });
 
   final String fullName;
   final double meals;
   final int paid;
+  final int cost;
+  final int balance; // closing balance (paid - cost)
   final bool isYou;
 
-  String get shortName => fullName.trim().split(' ').first;
+  String get shortName {
+    final t = fullName.trim();
+    return t.isEmpty ? '' : t.split(RegExp(r'\s+')).first;
+  }
 }
 
 class MonthReportData {
@@ -50,8 +57,8 @@ class MonthReportData {
 
   String get title => '${_months[month - 1]} $year';
 
-  int costOf(ReportMember m) => (m.meals * mealRate).round();
-  int balanceOf(ReportMember m) => m.paid - costOf(m);
+  int costOf(ReportMember m) => m.cost;
+  int balanceOf(ReportMember m) => m.balance;
 
   int get totalDeposit => members.fold(0, (s, m) => s + m.paid);
   int get extraCredit =>
@@ -90,11 +97,10 @@ String _num(double v) =>
     v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
 
 // ---------------------------------------------------------------------------
-// Colors (local, so this file does not depend on extra AppColors fields)
+// Colors
 // ---------------------------------------------------------------------------
 
 const _tealDark = MessLifeColors.navy;
-const _tealMid = MessLifeColors.navySecondary;
 const _green = MessLifeColors.primary;
 const _greenBg = Color(0xFFE3F3EA);
 const _greenSoft = Color(0xFFEAF6F0);
@@ -115,72 +121,88 @@ class MonthlyReportScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: MessLifeColors.background,
-      body: Column(
-        children: [
-          _Header(report: report),
-          Expanded(
-            child: SafeArea(
-              top: false,
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 480),
-                    child: Column(
-                      children: [
-                        _OverviewCard(report: report),
-                        const SizedBox(height: 12),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+    return Theme(
+      data: buildMessLifeTheme(),
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: const SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: Brightness.light,
+          statusBarBrightness: Brightness.dark,
+        ),
+        child: Scaffold(
+          backgroundColor: MessLifeColors.background,
+          body: Column(
+            children: [
+              _Header(report: report),
+              Expanded(
+                child: SafeArea(
+                  top: false,
+                  bottom: false,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 480),
+                        child: Column(
                           children: [
-                            Expanded(
-                              child: _SummaryTile(
-                                label: 'EXTRA CREDIT',
-                                value: '+$_taka${_commas(report.extraCredit)}',
-                                sub: '${report.creditMembers.length} members',
-                                icon: Icons.trending_up_rounded,
-                                fg: _green,
-                                bg: _greenBg,
-                                border: const Color(0xFFBFE3CF),
-                              ),
+                            _OverviewCard(report: report),
+                            const SizedBox(height: 12),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: _SummaryTile(
+                                    label: 'EXTRA CREDIT',
+                                    value:
+                                    '+$_taka${_commas(report.extraCredit)}',
+                                    sub: _members(
+                                        report.creditMembers.length),
+                                    icon: Icons.trending_up_rounded,
+                                    fg: _green,
+                                    bg: _greenBg,
+                                    border: const Color(0xFFBFE3CF),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: _SummaryTile(
+                                    label: 'OVERDUE',
+                                    value: '$_taka${_commas(report.overdue)}',
+                                    sub: _members(
+                                        report.overdueMembers.length),
+                                    icon: Icons.error_outline_rounded,
+                                    fg: _red,
+                                    bg: _redBg,
+                                    border: _redBorder,
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: _SummaryTile(
-                                label: 'OVERDUE',
-                                value: '$_taka${_commas(report.overdue)}',
-                                sub: '${report.overdueMembers.length} members',
-                                icon: Icons.error_outline_rounded,
-                                fg: _red,
-                                bg: _redBg,
-                                border: _redBorder,
-                              ),
-                            ),
+                            const SizedBox(height: 12),
+                            _MemberStatsCard(report: report),
+                            const SizedBox(height: 16),
+                            _ActionButtons(report: report),
                           ],
                         ),
-                        const SizedBox(height: 12),
-                        _MemberStatsCard(report: report),
-                        const SizedBox(height: 16),
-                        _ActionButtons(report: report),
-                      ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
+              DashboardBottomNavigation(
+                selectedIndex: 0,
+                onSelected: (i) {
+                  if (i == 0) Navigator.of(context).popUntil((r) => r.isFirst);
+                },
+              ),
+            ],
           ),
-          DashboardBottomNavigation(
-            selectedIndex: 0,
-            onSelected: (i) {
-              if (i == 0) Navigator.of(context).popUntil((r) => r.isFirst);
-            },
-          ),
-        ],
+        ),
       ),
     );
   }
+
+  static String _members(int n) => '$n ${n == 1 ? 'member' : 'members'}';
 }
 
 // ---------------------------------------------------------------------------
@@ -494,12 +516,16 @@ class _BigStat extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 4),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
-              color: color,
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              value,
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w800,
+                color: color,
+              ),
             ),
           ),
         ],
@@ -656,7 +682,7 @@ class _MemberStatsCard extends StatelessWidget {
                     borderRadius: BorderRadius.circular(20),
                   ),
                   child: Text(
-                    '${r.members.length} members',
+                    '${r.members.length} ${r.members.length == 1 ? 'member' : 'members'}',
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
@@ -667,7 +693,6 @@ class _MemberStatsCard extends StatelessWidget {
               ],
             ),
           ),
-          // column titles
           Container(
             color: const Color(0xFFEFF6F3),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
@@ -681,6 +706,17 @@ class _MemberStatsCard extends StatelessWidget {
               ],
             ),
           ),
+          if (r.members.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(20),
+              child: Text(
+                'No member data was recorded for this month.',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: MessLifeColors.textSecondary,
+                ),
+              ),
+            ),
           for (var i = 0; i < r.members.length; i++)
             _MemberRow(
               member: r.members[i],
@@ -694,7 +730,7 @@ class _MemberStatsCard extends StatelessWidget {
               color: _red,
               entries: [
                 for (final m in r.overdueMembers)
-                  (m.fullName, _money(-r.balanceOf(m)).replaceFirst('-', '')),
+                  (m.fullName, '$_taka${_commas(-r.balanceOf(m))}'),
               ],
             ),
           if (r.creditMembers.isNotEmpty)
@@ -772,7 +808,7 @@ class _MemberRow extends StatelessWidget {
                   child: Text(
                     member.shortName.isEmpty
                         ? '?'
-                        : member.shortName[0].toUpperCase(),
+                        : member.shortName.characters.first.toUpperCase(),
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w800,
@@ -806,6 +842,7 @@ class _MemberRow extends StatelessWidget {
                           ),
                       ],
                     ),
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
@@ -859,12 +896,15 @@ class _MemberRow extends StatelessWidget {
                   color: neg ? _redBg : _greenBg,
                   borderRadius: BorderRadius.circular(10),
                 ),
-                child: Text(
-                  _signedPlain(balance),
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    color: neg ? _red : _green,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    balance == 0 ? _plain(0) : _signedPlain(balance),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: neg ? _red : _green,
+                    ),
                   ),
                 ),
               ),
@@ -1031,64 +1071,4 @@ class _ActionButtons extends StatelessWidget {
       ],
     );
   }
-}
-
-// ---------------------------------------------------------------------------
-// Sample data (matches the design screenshots). Remove once real data exists.
-// ---------------------------------------------------------------------------
-
-final MonthReportData sampleAugust2026 = MonthReportData(
-  year: 2026,
-  month: 8,
-  bazar: 10740,
-  totalMeals: 191.5,
-  mealRate: 56.12,
-  isLive: true,
-  members: const [
-    ReportMember(fullName: 'Akif Hossain', meals: 33.5, paid: 4500, isYou: true),
-    ReportMember(fullName: 'Rakib Hasan', meals: 28, paid: 5000),
-    ReportMember(fullName: 'Solikath Islam', meals: 31.5, paid: 0),
-    ReportMember(fullName: 'Sourov Ahmed', meals: 25, paid: 4000),
-    ReportMember(fullName: 'Saiful Alam', meals: 30, paid: 5500),
-    ReportMember(fullName: 'Mushfiq Ullah', meals: 27, paid: 3000),
-    ReportMember(fullName: 'Maruf Hossain', meals: 16.5, paid: 5000),
-  ],
-);
-
-final MonthReportData sampleJuly2026 = MonthReportData(
-  year: 2026,
-  month: 7,
-  bazar: 9840,
-  totalMeals: 187.5,
-  mealRate: 52.47,
-  isLive: false,
-  members: const [
-    ReportMember(fullName: 'Akif Hossain', meals: 32, paid: 5000, isYou: true),
-    ReportMember(fullName: 'Rakib Hasan', meals: 27.5, paid: 4500),
-    ReportMember(fullName: 'Solikath Islam', meals: 30, paid: 0),
-    ReportMember(fullName: 'Sourov Ahmed', meals: 24, paid: 4000),
-    ReportMember(fullName: 'Saiful Alam', meals: 29, paid: 5000),
-    ReportMember(fullName: 'Mushfiq Ullah', meals: 26, paid: 3000),
-    ReportMember(fullName: 'Maruf Hossain', meals: 19, paid: 4800),
-  ],
-);
-
-/// Live (current) month sample. Replace with real Firestore data.
-final MonthReportData sampleNovember2026 = MonthReportData(
-  year: 2026,
-  month: 11,
-  bazar: sampleAugust2026.bazar,
-  totalMeals: sampleAugust2026.totalMeals,
-  mealRate: sampleAugust2026.mealRate,
-  isLive: true,
-  members: sampleAugust2026.members,
-);
-
-/// Looks up the detailed report for an archive month title ("July 2026").
-/// Returns null when no data exists yet. Replace with a Firestore read.
-MonthReportData? reportDetailFor(String monthTitle) {
-  for (final r in [sampleJuly2026, sampleAugust2026]) {
-    if (r.title == monthTitle) return r;
-  }
-  return null;
 }

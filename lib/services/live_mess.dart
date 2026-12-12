@@ -315,6 +315,7 @@ class LiveMess extends ChangeNotifier {
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _membersSub;
   final List<StreamSubscription<dynamic>> _monthSubs = [];
   Timer? _clock;
+  bool _wasLocked = false;
 
   // raw data
   String? _uid;
@@ -342,12 +343,19 @@ class LiveMess extends ChangeNotifier {
     if (_authSub != null) return;
     _authSub = FirebaseAuth.instance.authStateChanges().listen(_onAuth);
     // Month roll-over (the 1st at midnight): switch to the new month.
+    // Also flips the meal-cutoff lock on / off without needing a Firestore
+    // change (10 PM lock, 12 AM unlock).
     _clock = Timer.periodic(const Duration(seconds: 30), (_) {
       final k = liveMonthKey(DateTime.now());
       if (k != _monthKey) {
         _monthKey = k;
         _subscribeMonth();
         _rebuild();
+      }
+      final l = mealsLocked;
+      if (l != _wasLocked) {
+        _wasLocked = l;
+        notifyListeners();
       }
     });
   }
@@ -946,6 +954,34 @@ class LiveMess extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ───────────── meal cutoff ─────────────
+
+  /// True after the mess's `meal_cutoff_time` (Asia/Dhaka) until midnight,
+  /// for plain members. Admin / managers are never locked. At 12:00 AM the
+  /// new day starts and the lock lifts. Accepts "22:00" and "10:00 PM".
+  bool get mealsLocked {
+    final st = state;
+    final cutoff = _mess?['meal_cutoff_time'];
+    if (st == null || st.iAmManager || cutoff is! String) return false;
+    final m = RegExp(r'^\s*(\d{1,2}):(\d{2})\s*([AaPp][Mm])?')
+        .firstMatch(cutoff);
+    if (m == null) return false;
+    var h = int.parse(m[1]!);
+    final ap = m[3]?.toLowerCase();
+    if (ap == 'pm' && h < 12) h += 12;
+    if (ap == 'am' && h == 12) h = 0;
+    final cut = h * 60 + int.parse(m[2]!);
+    final t = DateTime.now().toUtc().add(const Duration(hours: 6)); // Dhaka
+    return t.hour * 60 + t.minute > cut;
+  }
+
+  void _checkCutoff() {
+    if (mealsLocked) {
+      throw StateError(
+          'Meal changes are closed after the cutoff time. They reopen at 12:00 AM.');
+    }
+  }
+
   // ───────────── writes ─────────────
 
   DocumentReference<Map<String, dynamic>> _monthRef(String messId, String key) =>
@@ -1055,9 +1091,11 @@ class LiveMess extends ChangeNotifier {
   }
 
   /// Permanent plan ("Always"): users' meal_preference on my member document.
+  /// Blocked for members after the daily cutoff.
   Future<void> setMealPreference(String slot, bool value) async {
     final s = state;
     if (s == null) throw StateError('You are not in a mess yet.');
+    _checkCutoff();
     await _db
         .collection('messes')
         .doc(s.messId)
@@ -1070,11 +1108,13 @@ class LiveMess extends ChangeNotifier {
   /// meal total (my meals + my guests) is always consistent. The month's
   /// cached total_mess_meals / meal_rate move by the same amount in the same
   /// transaction (Security Rules require them to agree).
+  /// Blocked for members after the daily cutoff.
   Future<void> setToday({
     Map<String, bool>? mine,
     Map<String, int>? guests,
   }) async {
     final s = _need();
+    _checkCutoff();
     final mess = _mess;
     if (mess == null) throw StateError('You are not in a mess yet.');
     final base = _monthRef(s.messId, s.monthKey);

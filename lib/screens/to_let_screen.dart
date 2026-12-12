@@ -1,9 +1,21 @@
 // File: lib/screens/to_let_screen.dart
-import 'dart:ui' show PathMetric;
+//
+// To-Let posts are LIVE: top-level Firestore collection `to_let_posts`
+// (Final Plan v2.3 section 3.2.3), filtered by this mess's id. A new mess has
+// no posts, so the screen starts empty. Only the admin / managers manage posts
+// (Security Rules). The post's gender comes from the mess itself
+// (mess_public.gender_type), it is not chosen in the form.
+//
+// Every create / update / delete / publish toggle also refreshes the public
+// listing summary on mess_public (has_mess_listing, has_sublet_listing,
+// is_to_let_open, min_rent, max_rent) in the SAME batch (plan 3.2.ক / 23.9).
+import 'dart:async';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/live_mess.dart';
 import 'bazar_screen.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
@@ -23,6 +35,23 @@ const _monthsShort = [
 
 String _monthYear(DateTime d) => '${_months[d.month - 1]} ${d.year}';
 
+/// "YYYY-MM" (the format stored in to_let_posts.available_from).
+String _monthKey(DateTime d) =>
+    '${d.year}-${d.month.toString().padLeft(2, '0')}';
+
+DateTime _parseMonthKey(dynamic v) {
+  if (v is String) {
+    final p = v.split('-');
+    if (p.length >= 2) {
+      final y = int.tryParse(p[0]);
+      final m = int.tryParse(p[1]);
+      if (y != null && m != null && m >= 1 && m <= 12) return DateTime(y, m);
+    }
+  }
+  final n = DateTime.now();
+  return DateTime(n.year, n.month);
+}
+
 String _taka(int n) {
   final s = n.abs().toString();
   final b = StringBuffer();
@@ -32,6 +61,9 @@ String _taka(int n) {
   }
   return '৳$b';
 }
+
+double _n(dynamic v) => v is num ? v.toDouble() : 0.0;
+String _nowIso() => DateTime.now().toUtc().toIso8601String();
 
 const _amber = Color(0xFFB56B0A);
 
@@ -67,6 +99,31 @@ const _filterDefs = <(String, String, String)>[
   ('Electric', '⚡', 'Electric'),
 ];
 
+// Default facilities are stored as keys ("attached_bath"); anything else the
+// admin types is stored as custom text (max 10, 30 characters each).
+String _keyOf(String label) => label
+    .trim()
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+    .replaceAll(RegExp(r'^_+|_+$'), '');
+
+final Set<String> _defaultLabels = {
+  ..._facilityOptions,
+  ..._kitchenOptions,
+};
+
+final Map<String, String> _knownLabels = {
+  for (final l in _defaultLabels) _keyOf(l): l,
+};
+
+String _labelOf(String key) =>
+    _knownLabels[key] ??
+        key
+            .split('_')
+            .where((e) => e.isNotEmpty)
+            .map((w) => '${w[0].toUpperCase()}${w.substring(1)}')
+            .join(' ');
+
 /// Bottom-nav taps from the To-Let screens: go back to the dashboard (root)
 /// and open the chosen tab on top of it.
 void _goNav(BuildContext context, int index) {
@@ -84,13 +141,41 @@ void _goNav(BuildContext context, int index) {
 
 // ───────── Model ─────────
 
+/// A vacant seat that can be posted (from messes/{id}/rooms).
+class _SeatOption {
+  const _SeatOption({
+    required this.roomId,
+    required this.roomName,
+    required this.floor,
+    required this.seatId,
+    required this.seatLabel,
+    required this.roomSeats,
+    this.rent,
+    this.facilityKeys = const [],
+  });
+
+  final String roomId;
+  final String roomName;
+  final String floor;
+  final String seatId;
+  final String seatLabel;
+  final int roomSeats;
+  final int? rent;
+
+  /// Room-level + seat-level facility keys (plan 21.3), used to pre-select
+  /// the facilities in the form.
+  final List<String> facilityKeys;
+}
+
 class _Listing {
   _Listing({
     required this.id,
     required this.roomName,
+    this.roomId,
+    this.seatId,
     this.seat = '',
     this.floor = '',
-    this.forMale = true,
+    this.genderType = 'male',
     this.isMess = true,
     required this.availableFrom,
     this.seats = 1,
@@ -102,20 +187,79 @@ class _Listing {
     Set<String>? water,
     Set<String>? fuel,
     this.description = '',
-    this.photos = 0,
+    this.photoUrls = const [],
+    this.photoPublicIds = const [],
     required this.posted,
+    this.publishedAt,
     this.views = 0,
-    this.active = true,
+    this.status = 'active',
   })  : facilities = facilities ?? <String>{},
         kitchen = kitchen ?? <String>{},
         water = water ?? <String>{},
         fuel = fuel ?? <String>{};
 
-  final String id;
+  /// Builds a listing from a to_let_posts document.
+  factory _Listing.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
+    final m = d.data() ?? const <String, dynamic>{};
+
+    List<String> strs(dynamic v) =>
+        [for (final x in (v as List? ?? const [])) '$x'];
+    Set<String> parts(dynamic v) => v is String && v.trim().isNotEmpty
+        ? v.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet()
+        : <String>{};
+
+    final fac = <String>{};
+    final kit = <String>{};
+    for (final k in strs(m['facility_keys'])) {
+      final label = _labelOf(k);
+      (_kitchenOptions.contains(label) ? kit : fac).add(label);
+    }
+    fac.addAll(strs(m['custom_facilities']));
+
+    final cook = m['cook_option'];
+    final seatCount = _n(m['seat_count']).round();
+    final rent = _n(m['rent']).round();
+    final meal = _n(m['estimated_meal_cost']).round();
+
+    return _Listing(
+      id: d.id,
+      roomId: m['room_id'] as String?,
+      seatId: m['seat_id'] as String?,
+      roomName: '${m['room_name'] ?? m['title'] ?? ''}',
+      seat: '${m['seat_label'] ?? ''}',
+      floor: '${m['floor'] ?? ''}',
+      genderType: '${m['gender_type'] ?? 'male'}',
+      isMess: m['listing_type'] != 'sublet',
+      availableFrom: _parseMonthKey(m['available_from']),
+      seats: seatCount < 1 ? 1 : seatCount,
+      rent: rent > 0 ? rent : null,
+      mealRate: meal > 0 ? meal : null,
+      facilities: fac,
+      kitchen: kit,
+      hasCook: cook == 'has_cook'
+          ? true
+          : cook == 'no_cook'
+          ? false
+          : null,
+      water: parts(m['water_option']),
+      fuel: parts(m['gas_option']),
+      description: '${m['description'] ?? ''}',
+      photoUrls: strs(m['photo_urls']),
+      photoPublicIds: strs(m['photo_public_ids']),
+      posted: liveParseDate(m['posted_at']) ?? DateTime.now(),
+      publishedAt: m['published_at'] as String?,
+      views: _n(m['views']).round(),
+      status: '${m['status'] ?? 'active'}',
+    );
+  }
+
+  final String id; // document id ('' for a listing not saved yet)
+  final String? roomId;
+  final String? seatId;
   final String roomName;
   final String seat;
   final String floor;
-  final bool forMale;
+  final String genderType; // male | female | mixed (copied from the mess)
   final bool isMess; // false = sublet
   final DateTime availableFrom;
   final int seats;
@@ -127,13 +271,36 @@ class _Listing {
   final Set<String> water;
   final Set<String> fuel;
   final String description;
-  final int photos;
+  final List<String> photoUrls;
+  final List<String> photoPublicIds;
   final DateTime posted;
+  final String? publishedAt;
   final int views;
-  bool active;
+  final String status; // draft | active | paused | filled | archived
+
+  bool get active => status == 'active';
+  int get photos => photoUrls.length;
+
+  String get seatText {
+    final s = seat.trim();
+    if (s.isEmpty) return '';
+    return s.toLowerCase().startsWith('seat') ? s : 'Seat $s';
+  }
 
   String get subtitle =>
-      [floor, seat].where((e) => e.trim().isNotEmpty).join(' · ');
+      [floor, seatText].where((e) => e.trim().isNotEmpty).join(' · ');
+
+  /// Default facilities -> catalog-style keys.
+  List<String> get facilityKeys => [
+    for (final f in [...facilities, ...kitchen])
+      if (_defaultLabels.contains(f)) _keyOf(f),
+  ];
+
+  /// Everything the admin typed himself.
+  List<String> get customFacilities => [
+    for (final f in [...facilities, ...kitchen])
+      if (!_defaultLabels.contains(f)) f,
+  ];
 }
 
 // ───────── Shared page shell ─────────
@@ -241,6 +408,8 @@ class _GradHeader extends StatelessWidget {
                       children: [
                         Text(
                           label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 11,
                             letterSpacing: 1.1,
@@ -285,33 +454,396 @@ class ToLetScreen extends StatefulWidget {
 }
 
 class _ToLetScreenState extends State<ToLetScreen> {
+  final _db = FirebaseFirestore.instance;
+
   int _tab = 0; // 0 = Active, 1 = All
   final Set<String> _filters = {};
   String? _confirmDeleteId;
 
-  // Sample data until listings are stored in Firestore.
-  final List<_Listing> _items = [
-    _Listing(
-      id: '1',
-      roomName: 'Room 201',
-      seat: 'Seat 4',
-      floor: '2nd Floor',
-      forMale: true,
-      isMess: true,
-      availableFrom: DateTime(2026, 9),
-      seats: 3,
-      rent: 3000,
-      mealRate: 1800,
-      facilities: {'Fan', 'Balcony', 'Attached Bath'},
-      hasCook: true,
-      water: {'Boiled'},
-      fuel: {'Line Gas'},
-      description: 'বালকনি আছে, বাথরুম সংযুক্ত। আলোবাতাস সমৃদ্ধ ও পরিষ্কার পরিচ্ছন্ন।',
-      photos: 3,
-      posted: DateTime(2026, 8, 5),
-      views: 47,
-    ),
-  ];
+  // live data
+  List<_Listing> _items = [];
+  bool _loadingPosts = true;
+  Object? _error;
+  String? _messId;
+  bool _isManager = false;
+  String _subKey = '';
+  Map<String, dynamic>? _pub; // mess_public/{messId}
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _sub;
+
+  String get _messName => LiveMess.instance.state?.messName ?? '';
+
+  @override
+  void initState() {
+    super.initState();
+    LiveMess.instance.addListener(_onLive);
+    LiveMess.instance.start();
+    _sync();
+  }
+
+  @override
+  void dispose() {
+    LiveMess.instance.removeListener(_onLive);
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  void _onLive() {
+    _sync();
+    if (mounted) setState(() {});
+  }
+
+  /// (Re)attaches the posts listener when the mess or my role changes.
+  void _sync() {
+    final s = LiveMess.instance.state;
+    final id = s?.messId;
+    final mgr = s?.iAmManager ?? false;
+    final key = '${id ?? ''}|$mgr';
+    if (key == _subKey) return;
+    _subKey = key;
+
+    _sub?.cancel();
+    _sub = null;
+    _messId = id;
+    _isManager = mgr;
+    _items = [];
+    _error = null;
+    _pub = null;
+
+    if (id == null || !mgr) {
+      _loadingPosts = false;
+      return;
+    }
+    _loadingPosts = true;
+    _loadPublic(id);
+    _sub = _db
+        .collection('to_let_posts')
+        .where('mess_id', isEqualTo: id)
+        .snapshots()
+        .listen((snap) {
+      final list = [for (final d in snap.docs) _Listing.fromDoc(d)]
+        ..sort((a, b) => b.posted.compareTo(a.posted));
+      if (!mounted) return;
+      setState(() {
+        _items = list;
+        _loadingPosts = false;
+        _error = null;
+        if (!list.any((l) => l.id == _confirmDeleteId)) {
+          _confirmDeleteId = null;
+        }
+      });
+    }, onError: (Object e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e;
+        _loadingPosts = false;
+      });
+    });
+  }
+
+  /// The mess's public document: gender type, area and map hash are copied
+  /// from it into every post (Security Rules require the gender to match).
+  Future<bool> _loadPublic(String id) async {
+    try {
+      final snap = await _db.collection('mess_public').doc(id).get();
+      if (id != _messId) return false;
+      _pub = snap.data();
+      return _pub != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<bool> _run(Future<void> Function() fn) async {
+    try {
+      await fn();
+      return true;
+    } on FirebaseException catch (e) {
+      _snack(e.code == 'permission-denied'
+          ? 'Only the admin or a manager can change To-Let posts.'
+          : (e.message ?? 'Something went wrong'));
+    } catch (_) {
+      _snack('Something went wrong');
+    }
+    return false;
+  }
+
+  DocumentReference<Map<String, dynamic>> _postRef(String id) =>
+      _db.collection('to_let_posts').doc(id);
+
+  /// Plan 3.2.ক: the public listing summary on mess_public, written in the
+  /// same batch as the post so search never shows a stale state.
+  Map<String, dynamic> _summary(Iterable<_Listing> active) {
+    final list = active.toList();
+    final rents = [
+      for (final l in list)
+        if (l.rent != null) l.rent!.toDouble(),
+    ]..sort();
+    return {
+      'has_mess_listing': list.any((l) => l.isMess),
+      'has_sublet_listing': list.any((l) => !l.isMess),
+      'is_to_let_open': list.isNotEmpty,
+      'min_rent': rents.isEmpty ? null : rents.first,
+      'max_rent': rents.isEmpty ? null : rents.last,
+      'updated_at': _nowIso(),
+    };
+  }
+
+  /// Room-level + seat-level facility keys of the chosen seat (plan 21.3):
+  /// effective facilities = mess ∪ room ∪ seat.
+  Future<Set<String>> _roomSeatKeys(String? roomId, String? seatId) async {
+    final id = _messId;
+    if (id == null || roomId == null || roomId.isEmpty) return {};
+    try {
+      final d = await _db
+          .collection('messes')
+          .doc(id)
+          .collection('rooms')
+          .doc(roomId)
+          .get();
+      final m = d.data();
+      if (m == null) return {};
+      final out = <String>{
+        for (final k in (m['facility_keys'] as List? ?? const [])) '$k',
+      };
+      for (final raw in (m['seats'] as List? ?? const [])) {
+        if (raw is Map && '${raw['id']}' == seatId) {
+          out.addAll([
+            for (final k in (raw['facility_keys'] as List? ?? const [])) '$k',
+          ]);
+        }
+      }
+      return out;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// Vacant seats of this mess that are not posted yet.
+  Future<List<_SeatOption>> _vacantSeats() async {
+    final id = _messId;
+    if (id == null) return const [];
+    try {
+      final snap =
+      await _db.collection('messes').doc(id).collection('rooms').get();
+      // A seat is "taken" only by a live post; archived / filled posts free it.
+      final used = {
+        for (final l in _items)
+          if (l.seatId != null &&
+              const ['draft', 'active', 'paused'].contains(l.status))
+            l.seatId!,
+      };
+      final docs = snap.docs.toList()
+        ..sort((a, b) => _n(a.data()['sort_order'])
+            .compareTo(_n(b.data()['sort_order'])));
+      final out = <_SeatOption>[];
+      for (final d in docs) {
+        final m = d.data();
+        if (m['active'] == false) continue;
+        final seatsRaw = m['seats'] as List? ?? const [];
+        final fixed = m['fixed_rent'];
+        final roomKeys = [
+          for (final k in (m['facility_keys'] as List? ?? const [])) '$k',
+        ];
+        for (final raw in seatsRaw) {
+          if (raw is! Map) continue;
+          final uid = raw['member_uid'] as String?;
+          if (uid != null && uid.isNotEmpty) continue;
+          // v2.3 seat status: only "vacant" seats can be posted.
+          final st = raw['status'];
+          if (st != null && st != 'vacant') continue;
+          if (raw['vacant'] == false) continue;
+          final seatId = '${raw['id'] ?? ''}';
+          if (seatId.isEmpty || used.contains(seatId)) continue;
+          var rent = _n(raw['rent']).round();
+          if (rent <= 0 && fixed is num && seatsRaw.isNotEmpty) {
+            rent = (fixed / seatsRaw.length).round();
+          }
+          final seatKeys = [
+            for (final k in (raw['facility_keys'] as List? ?? const [])) '$k',
+          ];
+          out.add(_SeatOption(
+            roomId: d.id,
+            roomName: '${m['name'] ?? ''}',
+            floor: '${m['floor'] ?? ''}',
+            seatId: seatId,
+            seatLabel: '${raw['label'] ?? ''}',
+            roomSeats: seatsRaw.length,
+            rent: rent > 0 ? rent : null,
+            facilityKeys: {...roomKeys, ...seatKeys}.toList(),
+          ));
+        }
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> _openForm([_Listing? listing]) async {
+    final id = _messId;
+    if (id == null) return;
+    if (_pub == null && !await _loadPublic(id)) {
+      _snack("Couldn't load your mess details. Check your connection.");
+      return;
+    }
+    final options =
+    listing == null ? await _vacantSeats() : const <_SeatOption>[];
+    if (!mounted) return;
+    final res = await Navigator.of(context).push<_Listing>(
+      MaterialPageRoute(
+        builder: (_) => _ListingFormScreen(
+          initial: listing,
+          genderType: '${_pub?['gender_type'] ?? 'male'}',
+          seatOptions: options,
+        ),
+      ),
+    );
+    if (res == null || !mounted) return;
+    await _saveListing(res, isNew: listing == null);
+  }
+
+  Future<void> _saveListing(_Listing l, {required bool isNew}) async {
+    final messId = _messId;
+    final pub = _pub;
+    if (messId == null || pub == null) return;
+
+    final now = _nowIso();
+    final messKeys = [
+      for (final k in (pub['facility_keys'] as List? ?? const [])) '$k',
+    ];
+    final own = l.facilityKeys;
+    // mess ∪ room ∪ seat (plan 21.3)
+    final inherited = await _roomSeatKeys(l.roomId, l.seatId);
+    final effective = {...messKeys, ...inherited, ...own}.toList();
+
+    final shared = <String, dynamic>{
+      'available_from': _monthKey(l.availableFrom),
+      'listing_type': l.isMess ? 'mess_seat' : 'sublet',
+      'rent': l.rent?.toDouble(),
+      'estimated_meal_cost': l.mealRate?.toDouble(),
+      'seat_count': l.seats.toDouble(),
+      'cook_option': l.hasCook == true
+          ? 'has_cook'
+          : l.hasCook == false
+          ? 'no_cook'
+          : null,
+      'water_option': l.water.isEmpty ? null : l.water.join(', '),
+      'gas_option': l.fuel.isEmpty ? null : l.fuel.join(', '),
+      'facility_keys': own,
+      'custom_facilities': l.customFacilities,
+      'effective_facility_keys': effective,
+      'description': l.description,
+      'updated_at': now,
+    };
+
+    final ok = await _run(() async {
+      final batch = _db.batch();
+      final DocumentReference<Map<String, dynamic>> ref =
+      isNew ? _db.collection('to_let_posts').doc() : _postRef(l.id);
+
+      if (isNew) {
+        batch.set(ref, {
+          'post_id': ref.id,
+          'mess_id': messId,
+          'area_id': pub['area_id'],
+          'geohash': (pub['position'] as Map?)?['geohash'],
+          'room_id': l.roomId,
+          'seat_id': l.seatId,
+          'room_name': l.roomName,
+          'seat_label': l.seat,
+          'floor': l.floor,
+          'title': l.roomName.length > 80
+              ? l.roomName.substring(0, 80)
+              : l.roomName,
+          'status': 'active',
+          'active': true,
+          'inquiry_count': 0.0,
+          'views': 0.0,
+          'include_mess_facilities': true,
+          'gender_type': pub['gender_type'],
+          'photo_urls': <String>[],
+          'photo_public_ids': <String>[],
+          'is_hidden_by_report': false,
+          'posted_at': now,
+          'published_at': now,
+          'created_at': now,
+          'schema_version': 1.0,
+          ...shared,
+        });
+      } else {
+        batch.update(ref, shared);
+      }
+
+      // Public listing summary (mess_public) — same batch.
+      final nextActive = [
+        ..._items.where((x) => x.id != ref.id && x.active),
+        if (isNew || l.active) l,
+      ];
+      batch.update(
+        _db.collection('mess_public').doc(messId),
+        _summary(nextActive),
+      );
+      await batch.commit();
+    });
+    if (ok) {
+      _snack(isNew ? 'Listing published' : 'Listing saved');
+      if (mounted) setState(() => _confirmDeleteId = null);
+    }
+  }
+
+  Future<void> _toggleActive(_Listing l) async {
+    final messId = _messId;
+    if (messId == null) return;
+    final turnOn = !l.active;
+    final now = _nowIso();
+    final ok = await _run(() async {
+      final batch = _db.batch();
+      batch.update(_postRef(l.id), {
+        'status': turnOn ? 'active' : 'paused',
+        'active': turnOn,
+        if (turnOn && l.publishedAt == null) 'published_at': now,
+        'updated_at': now,
+      });
+      final nextActive = [
+        for (final x in _items)
+          if (x.id == l.id ? turnOn : x.active) x,
+      ];
+      batch.update(
+        _db.collection('mess_public').doc(messId),
+        _summary(nextActive),
+      );
+      await batch.commit();
+    });
+    if (ok) _snack(turnOn ? 'Listing published' : 'Listing unpublished');
+    if (mounted) setState(() => _confirmDeleteId = null);
+  }
+
+  Future<void> _delete(_Listing l) async {
+    final messId = _messId;
+    if (messId == null) return;
+    final ok = await _run(() async {
+      final batch = _db.batch();
+      batch.delete(_postRef(l.id));
+      final nextActive = [
+        for (final x in _items)
+          if (x.id != l.id && x.active) x,
+      ];
+      batch.update(
+        _db.collection('mess_public').doc(messId),
+        _summary(nextActive),
+      );
+      await batch.commit();
+    });
+    if (ok) _snack('Listing deleted');
+    if (mounted) setState(() => _confirmDeleteId = null);
+  }
 
   List<_Listing> get _visible {
     Iterable<_Listing> r = _items;
@@ -326,74 +858,60 @@ class _ToLetScreenState extends State<ToLetScreen> {
 
   int get _activeCount => _items.where((l) => l.active).length;
 
-  void _snack(String msg) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg)));
-  }
-
-  Future<void> _openForm([_Listing? listing]) async {
-    final res = await Navigator.of(context).push<_Listing>(
-      MaterialPageRoute(builder: (_) => _ListingFormScreen(initial: listing)),
-    );
-    if (res == null || !mounted) return;
-    setState(() {
-      final i = _items.indexWhere((e) => e.id == res.id);
-      if (i >= 0) {
-        _items[i] = res;
-      } else {
-        _items.insert(0, res);
-      }
-      _confirmDeleteId = null;
-    });
-    _snack('Listing saved');
-  }
-
-  void _toggleActive(_Listing l) {
-    setState(() {
-      l.active = !l.active;
-      _confirmDeleteId = null;
-    });
-    _snack(l.active ? 'Listing published' : 'Listing unpublished');
-  }
-
-  void _delete(_Listing l) {
-    setState(() {
-      _items.removeWhere((e) => e.id == l.id);
-      _confirmDeleteId = null;
-    });
-    _snack('Listing deleted');
-  }
-
   @override
   Widget build(BuildContext context) {
-    final list = _visible;
+    return _Page(header: _header(), body: _body());
+  }
 
-    return _Page(
-      header: _header(),
-      body: list.isEmpty
-          ? _EmptyState(
+  Widget _body() {
+    final live = LiveMess.instance;
+    if (live.state == null) {
+      return live.loading
+          ? const _Spinner()
+          : const _Message(
+        icon: Icons.home_work_outlined,
+        text: "You're not in a mess yet.",
+      );
+    }
+    if (!_isManager) {
+      return const _Message(
+        icon: Icons.lock_outline_rounded,
+        text: 'Only the admin or a manager can manage To-Let posts.',
+      );
+    }
+    if (_error != null) {
+      return const _Message(
+        icon: Icons.cloud_off_rounded,
+        text: "Couldn't load your listings.",
+      );
+    }
+    if (_loadingPosts) return const _Spinner();
+
+    final list = _visible;
+    if (list.isEmpty) {
+      return _EmptyState(
         filtered: _filters.isNotEmpty && _items.isNotEmpty,
         onCreate: () => _openForm(),
-      )
-          : ListView.separated(
-        physics: const ClampingScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
-        itemCount: list.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 16),
-        itemBuilder: (_, i) {
-          final l = list[i];
-          return _ListingCard(
-            listing: l,
-            confirmingDelete: _confirmDeleteId == l.id,
-            onEdit: () => _openForm(l),
-            onToggle: () => _toggleActive(l),
-            onAskDelete: () => setState(() => _confirmDeleteId = l.id),
-            onConfirmDelete: () => _delete(l),
-            onKeep: () => setState(() => _confirmDeleteId = null),
-          );
-        },
-      ),
+      );
+    }
+    return ListView.separated(
+      physics: const ClampingScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 20),
+      itemCount: list.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 16),
+      itemBuilder: (_, i) {
+        final l = list[i];
+        return _ListingCard(
+          listing: l,
+          messName: _messName,
+          confirmingDelete: _confirmDeleteId == l.id,
+          onEdit: () => _openForm(l),
+          onToggle: () => _toggleActive(l),
+          onAskDelete: () => setState(() => _confirmDeleteId = l.id),
+          onConfirmDelete: () => _delete(l),
+          onKeep: () => setState(() => _confirmDeleteId = null),
+        );
+      },
     );
   }
 
@@ -405,9 +923,11 @@ class _ToLetScreenState extends State<ToLetScreen> {
     return _GradHeader(
       icon: Icons.arrow_back_rounded,
       onLeading: () => Navigator.of(context).maybePop(),
-      label: 'AL-AMIN MESS',
+      label: _messName.isEmpty ? 'TO-LET' : _messName.toUpperCase(),
       title: 'To-Let Posts',
-      trailing: _NewPostButton(onTap: () => _openForm()),
+      trailing: (_isManager && _messId != null)
+          ? _NewPostButton(onTap: () => _openForm())
+          : null,
       bottom: Column(
         children: [
           Align(
@@ -474,6 +994,47 @@ class _ToLetScreenState extends State<ToLetScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _Spinner extends StatelessWidget {
+  const _Spinner();
+
+  @override
+  Widget build(BuildContext context) => const Center(
+    child: CircularProgressIndicator(color: MessLifeColors.primary),
+  );
+}
+
+class _Message extends StatelessWidget {
+  const _Message({required this.icon, required this.text});
+
+  final IconData icon;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 34, color: MessLifeColors.primary),
+            const SizedBox(height: 12),
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: MessLifeColors.textPrimary,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -678,6 +1239,7 @@ class _EmptyState extends StatelessWidget {
 class _ListingCard extends StatelessWidget {
   const _ListingCard({
     required this.listing,
+    required this.messName,
     required this.confirmingDelete,
     required this.onEdit,
     required this.onToggle,
@@ -687,6 +1249,7 @@ class _ListingCard extends StatelessWidget {
   });
 
   final _Listing listing;
+  final String messName;
   final bool confirmingDelete;
   final VoidCallback onEdit;
   final VoidCallback onToggle;
@@ -871,49 +1434,55 @@ class _ListingCard extends StatelessWidget {
               ),
             ),
           ),
-          const Positioned(
-            left: 14,
-            bottom: 10,
-            child: Text(
-              'AL-AMIN MESS',
-              style: TextStyle(
-                fontSize: 11,
-                letterSpacing: 0.9,
-                fontWeight: FontWeight.w800,
-                color: Color(0xFFD5E6E8),
+          if (messName.isNotEmpty)
+            Positioned(
+              left: 14,
+              bottom: 10,
+              right: 70,
+              child: Text(
+                messName.toUpperCase(),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11,
+                  letterSpacing: 0.9,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFFD5E6E8),
+                ),
               ),
             ),
-          ),
-          Positioned(
-            right: 12,
-            bottom: 10,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.4),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(
-                    Icons.photo_camera_outlined,
-                    size: 12,
-                    color: Colors.white,
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    '${l.photos}',
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w800,
+          if (l.photos > 0)
+            Positioned(
+              right: 12,
+              bottom: 10,
+              child: Container(
+                padding:
+                const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.photo_camera_outlined,
+                      size: 12,
                       color: Colors.white,
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 5),
+                    Text(
+                      '${l.photos}',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -1005,6 +1574,32 @@ class _ListingCard extends StatelessWidget {
     );
   }
 
+  Widget _genderTag(String g) {
+    switch (g) {
+      case 'female':
+        return const _Tag(
+          'Female',
+          Color(0xFFFCE8F1),
+          Color(0xFFB02A6B),
+          emoji: '👩',
+        );
+      case 'mixed':
+        return const _Tag(
+          'Mixed',
+          Color(0xFFEDE7FB),
+          Color(0xFF5B3FB0),
+          emoji: '👥',
+        );
+      default:
+        return const _Tag(
+          'Male',
+          MessLifeColors.informationBackground,
+          MessLifeColors.information,
+          emoji: '👨',
+        );
+    }
+  }
+
   List<Widget> _infoTags(_Listing l) => [
     _Tag(
       'From ${_monthYear(l.availableFrom)}',
@@ -1012,20 +1607,7 @@ class _ListingCard extends StatelessWidget {
       MessLifeColors.primary,
       icon: Icons.calendar_today_outlined,
     ),
-    if (l.forMale)
-      const _Tag(
-        'Male',
-        MessLifeColors.informationBackground,
-        MessLifeColors.information,
-        emoji: '👨',
-      )
-    else
-      const _Tag(
-        'Female',
-        Color(0xFFFCE8F1),
-        Color(0xFFB02A6B),
-        emoji: '👩',
-      ),
+    _genderTag(l.genderType),
     if (l.isMess)
       const _Tag(
         'Mess',
@@ -1317,20 +1899,27 @@ InputDecoration _dec(String hint, {bool prefixTaka = false}) {
 }
 
 class _ListingFormScreen extends StatefulWidget {
-  const _ListingFormScreen({this.initial});
+  const _ListingFormScreen({
+    this.initial,
+    required this.genderType,
+    required this.seatOptions,
+  });
+
   final _Listing? initial;
+  final String genderType; // from the mess: male | female | mixed
+  final List<_SeatOption> seatOptions;
 
   @override
   State<_ListingFormScreen> createState() => _ListingFormScreenState();
 }
 
 class _ListingFormScreenState extends State<_ListingFormScreen> {
-  late bool _male;
   late bool _mess;
   late DateTime _from;
   late int _seats;
   bool? _hasCook;
-  late int _photos;
+  String? _roomId;
+  String? _seatId;
 
   final _room = TextEditingController();
   final _seatLabel = TextEditingController();
@@ -1363,12 +1952,12 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
     final l = widget.initial;
     final now = DateTime.now();
 
-    _male = l?.forMale ?? true;
     _mess = l?.isMess ?? true;
     _from = l?.availableFrom ?? DateTime(now.year, now.month);
-    _seats = l?.seats ?? 1;
+    _seats = (l?.seats ?? 1).clamp(1, 6);
     _hasCook = l?.hasCook;
-    _photos = l?.photos ?? 0;
+    _roomId = l?.roomId;
+    _seatId = l?.seatId;
 
     _room.text = l?.roomName ?? '';
     _seatLabel.text = l?.seat ?? '';
@@ -1437,25 +2026,74 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
   void _toggle(Set<String> set, String v) =>
       setState(() => set.contains(v) ? set.remove(v) : set.add(v));
 
+  /// Fill the room info from a real vacant seat of the mess, and pre-select
+  /// the facilities that room / seat already has (plan 21.3).
+  void _pickSeat(_SeatOption o) {
+    setState(() {
+      if (_seatId == o.seatId) {
+        _seatId = null;
+        _roomId = null;
+        return;
+      }
+      _roomId = o.roomId;
+      _seatId = o.seatId;
+      _room.text = o.roomName;
+      _seatLabel.text = o.seatLabel;
+      _floor.text = o.floor;
+      if (o.rent != null) _rent.text = '${o.rent}';
+      _seats = o.roomSeats.clamp(1, 6);
+
+      for (final k in o.facilityKeys) {
+        final label = _knownLabels[k];
+        if (label == null) continue; // unknown keys are still merged on save
+        (_kitchenOptions.contains(label) ? _kit : _fac).add(label);
+      }
+    });
+  }
+
+  void _error(String msg) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
   void _save() {
     final room = _editing ? widget.initial!.roomName : _room.text.trim();
     if (room.isEmpty) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('Enter a room name')));
+      _error('Enter a room name');
       return;
     }
+    final customs = [
+      for (final f in {..._fac, ..._kit})
+        if (!_defaultLabels.contains(f)) f,
+    ];
+    if (customs.length > 10) {
+      _error('You can add at most 10 custom facilities.');
+      return;
+    }
+    if (customs.any((f) => f.length > 30)) {
+      _error('Custom facility names can be 30 characters at most.');
+      return;
+    }
+    // Plan 3.2.3: water / gas options are limited to 40 characters.
+    if (_water.join(', ').length > 40 || _fuel.join(', ').length > 40) {
+      _error('Water / cooking options can be 40 characters in total at most.');
+      return;
+    }
+
     final rent = int.tryParse(_rent.text.trim());
     final meal = int.tryParse(_meal.text.trim());
     final old = widget.initial;
 
     Navigator.of(context).pop(
       _Listing(
-        id: old?.id ?? DateTime.now().microsecondsSinceEpoch.toString(),
+        id: old?.id ?? '',
+        roomId: _roomId,
+        seatId: _seatId,
         roomName: room,
         seat: _editing ? old!.seat : _seatLabel.text.trim(),
         floor: _editing ? old!.floor : _floor.text.trim(),
-        forMale: _male,
+        genderType: widget.genderType,
         isMess: _mess,
         availableFrom: _from,
         seats: _seats,
@@ -1467,12 +2105,25 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
         water: {..._water},
         fuel: {..._fuel},
         description: _desc.text.trim(),
-        photos: _photos,
+        photoUrls: old?.photoUrls ?? const [],
+        photoPublicIds: old?.photoPublicIds ?? const [],
         posted: old?.posted ?? DateTime.now(),
+        publishedAt: old?.publishedAt,
         views: old?.views ?? 0,
-        active: old?.active ?? true,
+        status: old?.status ?? 'active',
       ),
     );
+  }
+
+  String get _genderText {
+    switch (widget.genderType) {
+      case 'female':
+        return '👩  Female only — set by your mess';
+      case 'mixed':
+        return '👥  Mixed — any member can apply';
+      default:
+        return '👨  Male only — set by your mess';
+    }
   }
 
   @override
@@ -1493,22 +2144,21 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
         children: [
           _Section(
             title: 'Gender preference',
-            child: Row(
-              children: [
-                _BigChoice(
-                  label: 'Male',
-                  emoji: '👨',
-                  selected: _male,
-                  onTap: () => setState(() => _male = true),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+              decoration: BoxDecoration(
+                color: MessLifeColors.paleGreen,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Text(
+                _genderText,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: MessLifeColors.textPrimary,
                 ),
-                const SizedBox(width: 10),
-                _BigChoice(
-                  label: 'Female',
-                  emoji: '👩',
-                  selected: !_male,
-                  onTap: () => setState(() => _male = false),
-                ),
-              ],
+              ),
             ),
           ),
           _Section(
@@ -1602,7 +2252,7 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                [old!.roomName, old.seat]
+                                [old!.roomName, old.seatText]
                                     .where((e) => e.isNotEmpty)
                                     .join(' — '),
                                 style: const TextStyle(
@@ -1626,6 +2276,34 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
                     ),
                   )
                 else ...[
+                  if (widget.seatOptions.isNotEmpty) ...[
+                    const _FieldLabel('Pick a vacant seat'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final o in widget.seatOptions)
+                          _Choice(
+                            label: '${o.roomName} · Seat ${o.seatLabel}',
+                            selected: _seatId == o.seatId,
+                            onTap: () => _pickSeat(o),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                  ] else ...[
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        'No vacant seats found. Add seats in Rooms & Seats, '
+                            'or type the details below.',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: MessLifeColors.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
                   const _FieldLabel('Room Name'),
                   TextField(
                     controller: _room,
@@ -1878,46 +2556,26 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
           ),
           _Section(
             title: 'Description',
+            trailing: const _OptionalLabel(),
             child: TextField(
               controller: _desc,
               minLines: 4,
               maxLines: 6,
+              maxLength: 200,
               style: const TextStyle(fontSize: 14, height: 1.4),
               decoration: _dec(
                 'Describe the room — facilities, rules, surroundings…',
               ),
             ),
           ),
-          _Section(
+          const _Section(
             title: 'Photos',
-            trailing: Text(
-              '$_photos/5',
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
+            child: Text(
+              'Photo upload is not available yet.',
+              style: TextStyle(
+                fontSize: 12.5,
                 color: MessLifeColors.textSecondary,
               ),
-            ),
-            child: LayoutBuilder(
-              builder: (context, c) {
-                final tile = (c.maxWidth - 20) / 3;
-                return Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [
-                    for (var i = 0; i < 5; i++)
-                      _PhotoTile(
-                        width: tile,
-                        index: i,
-                        filled: i < _photos,
-                        // Placeholder: wire to image_picker + Storage later.
-                        onTap: () => setState(
-                              () => i < _photos ? _photos-- : _photos++,
-                        ),
-                      ),
-                  ],
-                );
-              },
             ),
           ),
           const SizedBox(height: 4),
@@ -2230,104 +2888,6 @@ class _PresetBox extends StatelessWidget {
   }
 }
 
-class _PhotoTile extends StatelessWidget {
-  const _PhotoTile({
-    required this.width,
-    required this.index,
-    required this.filled,
-    required this.onTap,
-  });
-
-  final double width;
-  final int index;
-  final bool filled;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final content = Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(
-          Icons.photo_camera_outlined,
-          size: 18,
-          color: filled ? MessLifeColors.primary : MessLifeColors.textSecondary,
-        ),
-        const SizedBox(height: 6),
-        Text(
-          filled ? 'Photo ${index + 1}' : 'Add',
-          style: TextStyle(
-            fontSize: 11.5,
-            fontWeight: FontWeight.w800,
-            color: filled
-                ? MessLifeColors.primary
-                : MessLifeColors.textSecondary,
-          ),
-        ),
-      ],
-    );
-
-    return GestureDetector(
-      onTap: onTap,
-      child: SizedBox(
-        width: width,
-        height: 72,
-        child: filled
-            ? Container(
-          decoration: BoxDecoration(
-            color: const Color(0xFFDDF0E6),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: MessLifeColors.primary, width: 1.3),
-          ),
-          child: content,
-        )
-            : CustomPaint(
-          painter: _DashedPainter(
-            color: MessLifeColors.primary.withValues(alpha: 0.35),
-          ),
-          child: Container(
-            decoration: BoxDecoration(
-              color: const Color(0xFFF2F9F5),
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: content,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _DashedPainter extends CustomPainter {
-  const _DashedPainter({required this.color});
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final path = Path()
-      ..addRRect(
-        RRect.fromRectAndRadius(
-          Offset.zero & size,
-          const Radius.circular(14),
-        ),
-      );
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4;
-    for (final PathMetric m in path.computeMetrics()) {
-      var d = 0.0;
-      while (d < m.length) {
-        canvas.drawPath(m.extractPath(d, d + 5), paint);
-        d += 9;
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(_DashedPainter old) => old.color != color;
-}
-
 // ───────── Sheets / dialogs ─────────
 
 class _MonthSheet extends StatelessWidget {
@@ -2436,6 +2996,7 @@ class _TextPromptState extends State<_TextPrompt> {
       content: TextField(
         controller: _ctrl,
         autofocus: true,
+        maxLength: 30,
         textInputAction: TextInputAction.done,
         onSubmitted: (v) => Navigator.of(context).pop(v),
         decoration: _dec(widget.hint),

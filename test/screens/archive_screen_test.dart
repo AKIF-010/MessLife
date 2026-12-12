@@ -1,7 +1,13 @@
+// File: test/screens/archive_screen_test.dart
+//
+// Black-box tests for ArchiveScreen. The screen now reads live Firestore data,
+// so these tests only cover what a user sees when NO closed months are
+// available (no mess loaded / no locked months). Tests that tap a month and
+// check the loaded report need a Firestore fake (e.g. fake_cloud_firestore)
+// and a fake LiveMess; see the notes at the bottom.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:messlife/screens/archive_screen.dart';
-import 'package:messlife/screens/monthly_report_screen.dart';
 
 import '../helpers/test_app.dart';
 
@@ -15,92 +21,36 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  group('ArchiveScreen', () {
-    testWidgets('shows header with title and month count', (tester) async {
+  group('ArchiveScreen (no closed months)', () {
+    testWidgets('shows header with title', (tester) async {
       await pumpScreen(tester);
       expect(find.text('ARCHIVE'), findsOneWidget);
       expect(find.text('Past Reports'), findsOneWidget);
-      expect(find.text('3 months'), findsOneWidget);
     });
 
-    testWidgets('shows the live report card for the current month',
-            (tester) async {
-          await pumpScreen(tester);
-          expect(find.text('November 2026'), findsOneWidget);
-          expect(find.text('Current month · still open'), findsOneWidget);
-          expect(find.text('Open live report ›'), findsOneWidget);
-          expect(find.text('মাসওয়ারি রিপোর্ট'), findsOneWidget);
-        });
-
-    testWidgets('lists the three past months as closed reports',
-            (tester) async {
-          await pumpScreen(tester);
-          expect(find.byType(MonthlyReportCard), findsNWidgets(3));
-          for (final m in ['July 2026', 'June 2026', 'May 2026']) {
-            expect(find.text(m), findsOneWidget);
-          }
-          expect(find.text('Closed'), findsNWidgets(3));
-        });
-
-    testWidgets('each card shows meal rate and meals', (tester) async {
+    testWidgets('shows zero months and no report cards', (tester) async {
       await pumpScreen(tester);
-      expect(find.text('Meal rate ৳52.47 · 187.5 meals'), findsOneWidget);
-      expect(find.text('Meal rate ৳49.34 · 181 meals'), findsOneWidget);
-      expect(find.text('Meal rate ৳47.95 · 171 meals'), findsOneWidget);
+      expect(find.text('0 months'), findsOneWidget);
+      expect(find.byType(MonthlyReportCard), findsNothing);
+      expect(find.text('Closed'), findsNothing);
     });
 
-    testWidgets('each card shows bazar, deposit and due metrics',
-            (tester) async {
-          await pumpScreen(tester);
-          expect(find.text('Bazar'), findsNWidgets(3));
-          expect(find.text('Deposit'), findsNWidgets(3));
-          expect(find.text('বকেয়া'), findsNWidgets(3));
-          for (final v in [
-            '৳9.8k', '৳26.3k', '৳6,089', // July
-            '৳8.9k', '৳32.4k', '৳56', // June
-            '৳8.2k', '৳30.5k', '৳384', // May
-          ]) {
-            expect(find.text(v), findsOneWidget);
-          }
-        });
-
-    testWidgets('each card shows credit and overdue counts', (tester) async {
+    testWidgets('shows the Bengali section title', (tester) async {
       await pumpScreen(tester);
-      expect(find.text('4 credit · 3 overdue'), findsOneWidget);
-      expect(find.text('6 credit · 1 overdue'), findsNWidgets(2));
+      expect(find.text('মাসওয়ারি রিপোর্ট'), findsOneWidget);
     });
 
-    testWidgets('each card shows the member initial chips', (tester) async {
+    testWidgets('shows the empty state', (tester) async {
       await pumpScreen(tester);
-      expect(find.text('A'), findsNWidgets(3));
-      expect(find.text('R'), findsNWidgets(3));
-      expect(find.text('S'), findsNWidgets(9));
+      expect(find.text('No past reports yet'), findsOneWidget);
     });
 
-    testWidgets('Open live report opens the monthly report screen',
-            (tester) async {
-          await pumpScreen(tester);
-          await tester.tap(find.text('Open live report ›'));
-          await tester.pumpAndSettle();
-          expect(find.byType(MonthlyReportScreen), findsOneWidget);
-        });
-
-    for (final month in ['July 2026', 'June 2026', 'May 2026']) {
-      testWidgets('tapping $month opens its report or shows a fallback',
-              (tester) async {
-            await pumpScreen(tester);
-            await tester.tap(find.text(month));
-            await tester.pumpAndSettle();
-
-            if (reportDetailFor(month) != null) {
-              expect(find.byType(MonthlyReportScreen), findsOneWidget);
-            } else {
-              expect(find.byType(MonthlyReportScreen), findsNothing);
-              expect(find.text('$month: report data not available yet'),
-                  findsOneWidget);
-            }
-          });
-    }
+    testWidgets('shows the bottom navigation', (tester) async {
+      await pumpScreen(tester);
+      for (final label in ['Home', 'Daily', 'Request', 'Chat', 'Bazar']) {
+        expect(find.text(label), findsOneWidget);
+      }
+    });
 
     testWidgets('back arrow closes the screen', (tester) async {
       tester.view.physicalSize = const Size(1080, 2800);
@@ -125,5 +75,36 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ArchiveScreen), findsNothing);
     });
+
+    testWidgets('Home tab closes the screen', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2800);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(buildTestApp(Builder(
+        builder: (context) => Scaffold(
+          body: ElevatedButton(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const ArchiveScreen()),
+            ),
+            child: const Text('open'),
+          ),
+        ),
+      )));
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Home'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ArchiveScreen), findsNothing);
+    });
   });
+
+  // With a Firestore fake seeded with locked months you can add, e.g.:
+  //  - header shows "N months" (singular "1 month" for one)
+  //  - one MonthlyReportCard per locked month, newest first
+  //  - each card shows meal rate, meals, bazar, deposit, due, credit/overdue
+  //  - the current month is not listed as a past report
+  //  - tapping a card opens MonthlyReportScreen with that month's members
+  //  - a read failure shows "Couldn't load <month>" and stays on the archive
 }

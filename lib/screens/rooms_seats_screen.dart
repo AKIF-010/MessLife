@@ -1,43 +1,58 @@
 // File: lib/screens/rooms_seats_screen.dart
+import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/auth_service.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
 import 'dashboard_screen.dart';
 import 'requests_screen.dart';
 
-// ───────── Model (local, in-memory for now) ─────────
+// ───────── Model (built from messes/{id}/rooms, live) ─────────
 
 class MessSeat {
   MessSeat({
     required this.label,
+    this.id = '',
+    this.memberUid,
     this.occupant,
-    this.features = 'Fan',
+    this.features = '',
+    this.facilityKeys = const [],
+    this.rent = 0,
     this.photos = 0,
   });
 
-  String label; // "A", "B", ...
-  String? occupant;
+  String id;
+  String label; // "1A", "1B", ...
+  String? memberUid;
+  String? occupant; // display name of the member
   String features;
+  List<String> facilityKeys;
+  int rent;
   int photos;
 
-  bool get occupied => occupant != null;
+  bool get occupied => memberUid != null;
 }
 
 class MessRoom {
   MessRoom({
     required this.name,
     required this.floor,
+    this.id = '',
     this.fixedRent,
+    this.sortOrder = 0,
     List<MessSeat>? seats,
   }) : seats = seats ?? [];
 
+  String id;
   String name;
   String floor;
   int? fixedRent;
+  int sortOrder;
   final List<MessSeat> seats;
 
   int get occupiedCount => seats.where((s) => s.occupied).length;
@@ -47,13 +62,27 @@ class MessRoom {
       ? (fixedRent! / seats.length).round()
       : null;
 
+  /// What one seat of this room costs (fixed-rent split, else the seat's own rent).
+  int? get shownPerSeat {
+    final p = perSeat;
+    if (p != null) return p;
+    if (seats.isEmpty || seats.first.rent <= 0) return null;
+    return seats.first.rent;
+  }
+
+  /// "1A" -> prefix "1", next free letter "C" -> "1C".
   String nextSeatLabel() {
+    var prefix = '';
+    if (seats.isNotEmpty) {
+      final m = RegExp(r'^\d+').firstMatch(seats.first.label);
+      prefix = m?.group(0) ?? '';
+    }
     final used = seats.map((s) => s.label).toSet();
     for (var i = 0; i < 26; i++) {
-      final letter = String.fromCharCode(65 + i);
-      if (!used.contains(letter)) return letter;
+      final label = '$prefix${String.fromCharCode(65 + i)}';
+      if (!used.contains(label)) return label;
     }
-    return '${seats.length + 1}';
+    return '$prefix${seats.length + 1}';
   }
 }
 
@@ -67,7 +96,12 @@ String _taka(int v) {
   return '৳${v < 0 ? '-' : ''}$b';
 }
 
+double _n(dynamic v) => v is num ? v.toDouble() : 0.0;
+String _nowIso() => DateTime.now().toUtc().toIso8601String();
+
 const _vacantColor = Color(0xFFE8A317);
+
+typedef _Doc = QueryDocumentSnapshot<Map<String, dynamic>>;
 
 // ───────── Screen ─────────
 
@@ -79,82 +113,368 @@ class RoomsSeatsScreen extends StatefulWidget {
 }
 
 class _RoomsSeatsScreenState extends State<RoomsSeatsScreen> {
-  // Sample data until rooms are stored in Firestore.
-  late final List<MessRoom> _rooms = [
-    MessRoom(
-      name: 'Room 101',
-      floor: 'Ground Floor',
-      fixedRent: 5800,
-      seats: [
-        MessSeat(
-          label: 'A',
-          occupant: 'Akif Hossain',
-          features: 'AC, Attached Bath',
-          photos: 2,
-        ),
-        MessSeat(
-          label: 'B',
-          occupant: 'Rakib Hasan',
-          features: 'AC, Attached Bath',
-          photos: 1,
-        ),
-      ],
-    ),
-    MessRoom(
-      name: 'Room 102',
-      floor: 'Ground Floor',
-      fixedRent: 5000,
-      seats: [
-        MessSeat(label: 'A', occupant: 'Solikath Islam'),
-        MessSeat(label: 'B', occupant: 'Sourov Ahmed'),
-      ],
-    ),
-    MessRoom(
-      name: 'Room 201',
-      floor: '2nd Floor',
-      fixedRent: 12000,
-      seats: [
-        MessSeat(label: 'A', occupant: 'Saiful Alam'),
-        MessSeat(label: 'B', occupant: 'Mushfiq Rahman'),
-        MessSeat(label: 'C', occupant: 'Tanvir Hasan'),
-        MessSeat(label: 'D'),
-      ],
-    ),
-  ];
+  final _db = FirebaseFirestore.instance;
 
-  MessRoom? _expanded;
-  MessRoom? _editing;
+  String? _uid;
+  String? _messId;
+  bool _loading = true;
+  bool _isManager = false;
+  Object? _error;
 
-  int get _occupied => _rooms.fold(0, (a, r) => a + r.occupiedCount);
-  int get _totalSeats => _rooms.fold(0, (a, r) => a + r.seats.length);
-  int get _vacant => _totalSeats - _occupied;
+  String _messName = '';
+  int _defaultRent = 0;
+  List<_Doc> _roomDocs = [];
+  List<_Doc> _memberDocs = [];
+
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _messSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _membersSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _roomsSub;
+
+  String? _expandedId;
+  String? _editingId;
+
+  DocumentReference<Map<String, dynamic>> get _messRef =>
+      _db.collection('messes').doc(_messId);
+  CollectionReference<Map<String, dynamic>> get _roomsCol =>
+      _messRef.collection('rooms');
+  CollectionReference<Map<String, dynamic>> get _membersCol =>
+      _messRef.collection('members');
+
+  @override
+  void initState() {
+    super.initState();
+    _uid = AuthService.instance.currentUser?.uid;
+    if (_uid == null) {
+      _loading = false;
+    } else {
+      _listenUser();
+    }
+  }
+
+  @override
+  void dispose() {
+    _userSub?.cancel();
+    _cancelMessSubs();
+    super.dispose();
+  }
+
+  // ───── listeners ─────
+
+  void _fail(Object e) {
+    if (!mounted) return;
+    setState(() {
+      _error = e;
+      _loading = false;
+    });
+  }
+
+  void _refresh() {
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _error = null;
+    });
+  }
+
+  void _cancelMessSubs() {
+    _messSub?.cancel();
+    _membersSub?.cancel();
+    _roomsSub?.cancel();
+    _messSub = _membersSub = _roomsSub = null;
+  }
+
+  void _listenUser() {
+    _userSub = _db.collection('users').doc(_uid).snapshots().listen((s) {
+      final id = s.data()?['current_mess_id'] as String?;
+      if (id != _messId) {
+        _messId = id;
+        _listenMess();
+      } else if (_loading && id == null) {
+        setState(() => _loading = false);
+      }
+    }, onError: _fail);
+  }
+
+  void _listenMess() {
+    _cancelMessSubs();
+    _roomDocs = [];
+    _memberDocs = [];
+    _messName = '';
+    _isManager = false;
+    _error = null;
+    if (_messId == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    if (mounted) setState(() => _loading = true);
+
+    _messSub = _messRef.snapshots().listen((s) {
+      final d = s.data() ?? {};
+      _messName = (d['mess_name'] as String?) ?? '';
+      _defaultRent = _n(d['default_rent']).round();
+      _refresh();
+    }, onError: _fail);
+
+    _membersSub = _membersCol.snapshots().listen((s) {
+      _memberDocs = s.docs;
+      Map<String, dynamic>? mine;
+      for (final d in s.docs) {
+        if (d.id == _uid) mine = d.data();
+      }
+      _isManager = mine != null &&
+          mine['is_active'] == true &&
+          (mine['role'] == 'admin' || mine['is_manager'] == true);
+      _refresh();
+    }, onError: _fail);
+
+    _roomsSub = _roomsCol.snapshots().listen((s) {
+      _roomDocs = s.docs;
+      _refresh();
+    }, onError: _fail);
+  }
+
+  // ───── derived data ─────
+
+  bool _active(Map<String, dynamic> m) {
+    if (m['is_active'] != true) return false;
+    final st = m['status'];
+    return st == null || st == 'active';
+  }
+
+  Map<String, String> get _memberNames => {
+    for (final d in _memberDocs)
+      d.id: (((d.data()['name'] as String?) ?? '').trim().isEmpty
+          ? 'Member'
+          : (d.data()['name'] as String).trim()),
+  };
+
+  List<MessRoom> get _rooms {
+    final names = _memberNames;
+    final list = <MessRoom>[];
+    for (final d in _roomDocs) {
+      final m = d.data();
+      final seats = <MessSeat>[];
+      for (final raw in (m['seats'] as List? ?? const [])) {
+        if (raw is! Map) continue;
+        final uid = raw['member_uid'] as String?;
+        final has = uid != null && uid.isNotEmpty;
+        final keys = [
+          for (final k in (raw['facility_keys'] as List? ?? const [])) '$k',
+        ];
+        seats.add(MessSeat(
+          id: '${raw['id'] ?? ''}',
+          label: '${raw['label'] ?? ''}',
+          memberUid: has ? uid : null,
+          occupant: has ? (names[uid] ?? 'Member') : null,
+          facilityKeys: keys,
+          features: keys.join(', '),
+          rent: _n(raw['rent']).round(),
+        ));
+      }
+      final fixed = m['fixed_rent'];
+      list.add(MessRoom(
+        id: d.id,
+        name: '${m['name'] ?? ''}',
+        floor: '${m['floor'] ?? ''}',
+        fixedRent: fixed is num ? fixed.round() : null,
+        sortOrder: _n(m['sort_order']).round(),
+        seats: seats,
+      ));
+    }
+    list.sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    return list;
+  }
+
+  // ───── writes ─────
 
   void _toast(String message) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<void> _addRoom() async {
-    final data = await showAddRoomSheet(context);
-    if (data == null || !mounted) return;
-    final room = MessRoom(
-      name: data.name,
-      floor: data.floor,
-      fixedRent: data.rent,
-    );
-    setState(() {
-      _rooms.add(room);
-      _expanded = room; // open it so seats can be added right away
+  Future<void> _run(Future<void> Function() fn) async {
+    try {
+      await fn();
+    } on FirebaseException catch (e) {
+      _toast(e.code == 'permission-denied'
+          ? 'Only the admin or a manager can change rooms.'
+          : (e.message ?? 'Something went wrong'));
+    } catch (_) {
+      _toast('Something went wrong');
+    }
+  }
+
+  Map<String, dynamic> _seatToMap(MessSeat s, int i) => {
+    'id': s.id,
+    'label': s.label,
+    'member_uid': s.memberUid,
+    'rent': s.rent.toDouble(),
+    'vacant': s.memberUid == null,
+    'status': s.memberUid == null ? 'vacant' : 'occupied',
+    'sort_order': i.toDouble(),
+    'facility_keys': s.facilityKeys,
+  };
+
+  /// messes/{id}.capacity and mess_public.available_seat_count follow the rooms.
+  void _writeCapacity(WriteBatch b, List<MessRoom> next) {
+    final seats = next.fold<int>(0, (a, r) => a + r.seats.length);
+    final occ = next.fold<int>(0, (a, r) => a + r.occupiedCount);
+    final now = _nowIso();
+    b.update(_messRef, {
+      'capacity': {
+        'room_count': next.length.toDouble(),
+        'seat_count': seats.toDouble(),
+        'occupied_seat_count': occ.toDouble(),
+      },
+      'last_activity_at': now,
+    });
+    b.update(_db.collection('mess_public').doc(_messId), {
+      'available_seat_count': (seats - occ).toDouble(),
+      'updated_at': now,
     });
   }
 
-  void _toggle(MessRoom room) {
-    setState(() => _expanded = identical(_expanded, room) ? null : room);
+  /// Saves one room (name / floor / fixed rent / seats), the member documents
+  /// that changed seat, and the mess capacity, in one batch.
+  Future<void> _commitRoom(
+      MessRoom updated, {
+        Map<String, Map<String, dynamic>> members = const {},
+      }) {
+    return _run(() async {
+      if (updated.fixedRent != null && updated.seats.isNotEmpty) {
+        final per = (updated.fixedRent! / updated.seats.length).round();
+        for (final s in updated.seats) {
+          s.rent = per;
+        }
+      }
+      final b = _db.batch();
+      b.update(_roomsCol.doc(updated.id), {
+        'name': updated.name,
+        'floor': updated.floor,
+        'fixed_rent': updated.fixedRent?.toDouble(),
+        'seats': [
+          for (var i = 0; i < updated.seats.length; i++)
+            _seatToMap(updated.seats[i], i),
+        ],
+      });
+      members.forEach((uid, data) => b.update(_membersCol.doc(uid), data));
+      final next = [
+        for (final r in _rooms) r.id == updated.id ? updated : r,
+      ];
+      _writeCapacity(b, next);
+      await b.commit();
+    });
   }
 
-  void _addSeat(MessRoom room) {
-    setState(() => room.seats.add(MessSeat(label: room.nextSeatLabel())));
+  MessRoom _copy(MessRoom r, {String? name, int? fixedRent, bool setRent = false}) =>
+      MessRoom(
+        id: r.id,
+        name: name ?? r.name,
+        floor: r.floor,
+        fixedRent: setRent ? fixedRent : r.fixedRent,
+        sortOrder: r.sortOrder,
+        seats: [
+          for (final s in r.seats)
+            MessSeat(
+              id: s.id,
+              label: s.label,
+              memberUid: s.memberUid,
+              occupant: s.occupant,
+              features: s.features,
+              facilityKeys: s.facilityKeys,
+              rent: s.rent,
+              photos: s.photos,
+            ),
+        ],
+      );
+
+  Future<void> _addRoom() async {
+    final data = await showAddRoomSheet(context);
+    if (data == null || !mounted) return;
+    await _run(() async {
+      final current = _rooms;
+      final ref = _roomsCol.doc();
+      final room = MessRoom(
+        id: ref.id,
+        name: data.name,
+        floor: data.floor,
+        fixedRent: data.rent,
+        sortOrder: current.length,
+      );
+      final b = _db.batch();
+      b.set(ref, {
+        'name': room.name,
+        'floor': room.floor,
+        'fixed_rent': room.fixedRent?.toDouble(),
+        'seats': <Map<String, dynamic>>[],
+        'facility_keys': <String>[],
+        'custom_facilities': <String>[],
+        'created_at': _nowIso(),
+        'sort_order': current.length.toDouble(),
+        'active': true,
+      });
+      _writeCapacity(b, [...current, room]);
+      await b.commit();
+      if (mounted) setState(() => _expandedId = ref.id); // add seats right away
+    });
+  }
+
+  /// Removes a whole room. Members seated in it lose their seat; the mess
+  /// capacity is recalculated in the same batch.
+  Future<void> _deleteRoom(MessRoom room) async {
+    final seated = room.occupiedCount;
+    final ok = await _confirm(
+      title: 'Delete ${room.name}?',
+      message: seated > 0
+          ? '$seated ${seated == 1 ? 'member is' : 'members are'} seated in '
+          'this room. They will lose their seat, and the room with its '
+          '${room.seats.length} ${room.seats.length == 1 ? 'seat' : 'seats'} '
+          'will be removed.'
+          : room.seats.isEmpty
+          ? 'This room will be removed.'
+          : 'This room and its ${room.seats.length} '
+          '${room.seats.length == 1 ? 'seat' : 'seats'} will be removed.',
+      action: 'Delete',
+    );
+    if (!ok || !mounted) return;
+    await _run(() async {
+      final b = _db.batch();
+      b.delete(_roomsCol.doc(room.id));
+      for (final s in room.seats) {
+        final uid = s.memberUid;
+        if (uid != null) {
+          b.update(_membersCol.doc(uid), {'room_id': null, 'seat_id': null});
+        }
+      }
+      _writeCapacity(b, [
+        for (final r in _rooms)
+          if (r.id != room.id) r,
+      ]);
+      await b.commit();
+      if (!mounted) return;
+      setState(() {
+        if (_expandedId == room.id) _expandedId = null;
+        if (_editingId == room.id) _editingId = null;
+      });
+    });
+  }
+
+  Future<void> _saveRoomEdit(MessRoom room, String name, int? rent) async {
+    setState(() => _editingId = null);
+    await _commitRoom(_copy(room, name: name, fixedRent: rent, setRent: true));
+  }
+
+  Future<void> _addSeat(MessRoom room) async {
+    final updated = _copy(room);
+    updated.seats.add(MessSeat(
+      id: '${room.id}_${DateTime.now().microsecondsSinceEpoch}',
+      label: room.nextSeatLabel(),
+      rent: room.shownPerSeat ?? _defaultRent,
+    ));
+    await _commitRoom(updated);
   }
 
   Future<void> _toggleOccupant(MessRoom room, MessSeat seat) async {
@@ -164,19 +484,56 @@ class _RoomsSeatsScreenState extends State<RoomsSeatsScreen> {
         message: 'Remove ${seat.occupant} from Seat ${seat.label}?',
         action: 'Remove',
       );
-      if (ok && mounted) setState(() => seat.occupant = null);
-    } else {
-      final name = await showDialog<String>(
-        context: context,
-        builder: (_) => Theme(
-          data: buildMessLifeTheme(),
-          child: _NameDialog(seatLabel: seat.label),
-        ),
-      );
-      if (name != null && name.isNotEmpty && mounted) {
-        setState(() => seat.occupant = name);
-      }
+      if (!ok || !mounted) return;
+      final updated = _copy(room);
+      final s = updated.seats.firstWhere((e) => e.id == seat.id);
+      final uid = s.memberUid!;
+      s.memberUid = null;
+      s.occupant = null;
+      await _commitRoom(updated, members: {
+        uid: {'room_id': null, 'seat_id': null},
+      });
+      return;
     }
+
+    // Members who do not have a seat yet.
+    final seated = {
+      for (final r in _rooms)
+        for (final s in r.seats)
+          if (s.memberUid != null) s.memberUid!,
+    };
+    final options = <(String, String)>[
+      for (final d in _memberDocs)
+        if (_active(d.data()) && !seated.contains(d.id))
+          (d.id, _memberNames[d.id] ?? 'Member'),
+    ];
+    if (options.isEmpty) {
+      _toast('Every member already has a seat.');
+      return;
+    }
+    final uid = await showDialog<String>(
+      context: context,
+      builder: (_) => Theme(
+        data: buildMessLifeTheme(),
+        child: _MemberPickDialog(seatLabel: seat.label, options: options),
+      ),
+    );
+    if (uid == null || !mounted) return;
+
+    final updated = _copy(room);
+    final s = updated.seats.firstWhere((e) => e.id == seat.id);
+    s.memberUid = uid;
+    s.occupant = _memberNames[uid];
+    final perSeat = updated.fixedRent != null && updated.seats.isNotEmpty
+        ? (updated.fixedRent! / updated.seats.length).round()
+        : s.rent;
+    await _commitRoom(updated, members: {
+      uid: {
+        'room_id': room.id,
+        'seat_id': s.id,
+        'seat_rent': perSeat.toDouble(),
+      },
+    });
   }
 
   Future<void> _deleteSeat(MessRoom room, MessSeat seat) async {
@@ -187,7 +544,13 @@ class _RoomsSeatsScreenState extends State<RoomsSeatsScreen> {
           : 'This seat will be removed from ${room.name}.',
       action: 'Delete',
     );
-    if (ok && mounted) setState(() => room.seats.remove(seat));
+    if (!ok || !mounted) return;
+    final updated = _copy(room);
+    updated.seats.removeWhere((e) => e.id == seat.id);
+    await _commitRoom(updated, members: {
+      if (seat.memberUid != null)
+        seat.memberUid!: {'room_id': null, 'seat_id': null},
+    });
   }
 
   Future<bool> _confirm({
@@ -234,6 +597,10 @@ class _RoomsSeatsScreenState extends State<RoomsSeatsScreen> {
     return ok ?? false;
   }
 
+  void _toggle(MessRoom room) {
+    setState(() => _expandedId = _expandedId == room.id ? null : room.id);
+  }
+
   void _onNav(int index) {
     final nav = Navigator.of(context);
     switch (index) {
@@ -253,9 +620,113 @@ class _RoomsSeatsScreenState extends State<RoomsSeatsScreen> {
     }
   }
 
+  // ───── build ─────
+
+  Widget _stateMessage(String text, IconData icon) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 34, color: MessLifeColors.primary),
+            const SizedBox(height: 12),
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: MessLifeColors.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _body(List<MessRoom> rooms, int totalSeats) {
+    if (_loading) {
+      return const Center(
+        child: CircularProgressIndicator(color: MessLifeColors.primary),
+      );
+    }
+    if (_error != null) {
+      return _stateMessage("Couldn't load rooms.", Icons.cloud_off_rounded);
+    }
+    if (_messId == null) {
+      return _stateMessage("You're not in a mess yet.", Icons.home_work_outlined);
+    }
+    if (rooms.isEmpty) {
+      return _stateMessage(
+        _isManager
+            ? 'No rooms yet. Tap "Add Room" to create the first one.'
+            : 'No rooms have been added yet.',
+        Icons.meeting_room_outlined,
+      );
+    }
+
+    return ScrollConfiguration(
+      behavior: ScrollConfiguration.of(context).copyWith(overscroll: false),
+      child: ListView(
+        physics: const ClampingScrollPhysics(),
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.fromLTRB(14, 16, 14, 22),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
+            child: Row(
+              children: [
+                const Text(
+                  'ALL ROOMS',
+                  style: TextStyle(
+                    color: MessLifeColors.textSecondary,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.8,
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  '${rooms.length} ${rooms.length == 1 ? 'room' : 'rooms'}'
+                      ' · $totalSeats ${totalSeats == 1 ? 'seat' : 'seats'}',
+                  style: const TextStyle(
+                    color: MessLifeColors.textSecondary,
+                    fontSize: 11,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          for (final room in rooms) ...[
+            _RoomCard(
+              key: ValueKey(room.id),
+              room: room,
+              canEdit: _isManager,
+              expanded: _expandedId == room.id,
+              editing: _editingId == room.id,
+              onToggle: () => _toggle(room),
+              onEdit: () => setState(() => _editingId = room.id),
+              onSave: (name, rent) => _saveRoomEdit(room, name, rent),
+              onDeleteRoom: () => _deleteRoom(room),
+              onAddSeat: () => _addSeat(room),
+              onOccupant: (seat) => _toggleOccupant(room, seat),
+              onDelete: (seat) => _deleteSeat(room, seat),
+            ),
+            const SizedBox(height: 12),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final rooms = _rooms;
+    final totalSeats = rooms.fold<int>(0, (a, r) => a + r.seats.length);
+    final occupied = rooms.fold<int>(0, (a, r) => a + r.occupiedCount);
 
     return Theme(
       data: buildMessLifeTheme(),
@@ -270,70 +741,15 @@ class _RoomsSeatsScreenState extends State<RoomsSeatsScreen> {
           body: Column(
             children: [
               _RoomsHeader(
-                rooms: _rooms.length,
-                occupied: _occupied,
-                vacant: _vacant,
+                messName: _messName,
+                rooms: rooms.length,
+                occupied: occupied,
+                vacant: totalSeats - occupied,
+                canEdit: _isManager && _messId != null,
                 onBack: () => Navigator.of(context).pop(),
                 onAddRoom: _addRoom,
               ),
-              Expanded(
-                child: ScrollConfiguration(
-                  behavior: ScrollConfiguration.of(context)
-                      .copyWith(overscroll: false),
-                  child: ListView(
-                    physics: const ClampingScrollPhysics(),
-                    keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: const EdgeInsets.fromLTRB(14, 16, 14, 22),
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
-                        child: Row(
-                          children: [
-                            const Text(
-                              'ALL ROOMS',
-                              style: TextStyle(
-                                color: MessLifeColors.textSecondary,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 0.8,
-                              ),
-                            ),
-                            const Spacer(),
-                            Text(
-                              '${_rooms.length} ${_rooms.length == 1 ? 'room' : 'rooms'}'
-                                  ' · $_totalSeats ${_totalSeats == 1 ? 'seat' : 'seats'}',
-                              style: const TextStyle(
-                                color: MessLifeColors.textSecondary,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      for (final room in _rooms) ...[
-                        _RoomCard(
-                          key: ObjectKey(room),
-                          room: room,
-                          expanded: identical(_expanded, room),
-                          editing: identical(_editing, room),
-                          onToggle: () => _toggle(room),
-                          onEdit: () => setState(() => _editing = room),
-                          onSave: (name, rent) => setState(() {
-                            room.name = name;
-                            room.fixedRent = rent;
-                            _editing = null;
-                          }),
-                          onAddSeat: () => _addSeat(room),
-                          onOccupant: (seat) => _toggleOccupant(room, seat),
-                          onDelete: (seat) => _deleteSeat(room, seat),
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
+              Expanded(child: _body(rooms, totalSeats)),
               if (!keyboardOpen)
                 DashboardBottomNavigation(
                   selectedIndex: 0,
@@ -351,16 +767,20 @@ class _RoomsSeatsScreenState extends State<RoomsSeatsScreen> {
 
 class _RoomsHeader extends StatelessWidget {
   const _RoomsHeader({
+    required this.messName,
     required this.rooms,
     required this.occupied,
     required this.vacant,
+    required this.canEdit,
     required this.onBack,
     required this.onAddRoom,
   });
 
+  final String messName;
   final int rooms;
   final int occupied;
   final int vacant;
+  final bool canEdit;
   final VoidCallback onBack;
   final VoidCallback onAddRoom;
 
@@ -401,21 +821,25 @@ class _RoomsHeader extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'AL-AMIN MESS',
-                          style: TextStyle(
+                          messName.isEmpty
+                              ? 'MESSLIFE BD'
+                              : messName.toUpperCase(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
                             color: Color(0x8CFFFFFF),
                             fontSize: 10.5,
                             fontWeight: FontWeight.w700,
                             letterSpacing: 0.9,
                           ),
                         ),
-                        SizedBox(height: 1),
-                        Text(
+                        const SizedBox(height: 1),
+                        const Text(
                           'Rooms & Seats',
                           style: TextStyle(
                             color: Colors.white,
@@ -427,35 +851,37 @@ class _RoomsHeader extends StatelessWidget {
                       ],
                     ),
                   ),
-                  GestureDetector(
-                    onTap: onAddRoom,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0x1FFFFFFF),
-                        borderRadius: BorderRadius.circular(99),
-                        border: Border.all(color: const Color(0x40FFFFFF)),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.add_rounded, size: 16, color: Colors.white),
-                          SizedBox(width: 4),
-                          Text(
-                            'Add Room',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
+                  if (canEdit)
+                    GestureDetector(
+                      onTap: onAddRoom,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0x1FFFFFFF),
+                          borderRadius: BorderRadius.circular(99),
+                          border: Border.all(color: const Color(0x40FFFFFF)),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.add_rounded,
+                                size: 16, color: Colors.white),
+                            SizedBox(width: 4),
+                            Text(
+                              'Add Room',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                  ),
                 ],
               ),
               const SizedBox(height: 14),
@@ -525,11 +951,13 @@ class _StatPill extends StatelessWidget {
 class _RoomCard extends StatelessWidget {
   const _RoomCard({
     required this.room,
+    required this.canEdit,
     required this.expanded,
     required this.editing,
     required this.onToggle,
     required this.onEdit,
     required this.onSave,
+    required this.onDeleteRoom,
     required this.onAddSeat,
     required this.onOccupant,
     required this.onDelete,
@@ -537,11 +965,13 @@ class _RoomCard extends StatelessWidget {
   });
 
   final MessRoom room;
+  final bool canEdit;
   final bool expanded;
   final bool editing;
   final VoidCallback onToggle;
   final VoidCallback onEdit;
   final void Function(String name, int? rent) onSave;
+  final VoidCallback onDeleteRoom;
   final VoidCallback onAddSeat;
   final void Function(MessSeat seat) onOccupant;
   final void Function(MessSeat seat) onDelete;
@@ -573,7 +1003,12 @@ class _RoomCard extends StatelessWidget {
                   Expanded(
                     child: editing
                         ? _RoomEditor(room: room, onSave: onSave)
-                        : _RoomSummary(room: room, onEdit: onEdit),
+                        : _RoomSummary(
+                      room: room,
+                      canEdit: canEdit,
+                      onEdit: onEdit,
+                      onDelete: onDeleteRoom,
+                    ),
                   ),
                   const SizedBox(width: 8),
                   if (!editing) _OccupancyDots(room: room),
@@ -590,6 +1025,7 @@ class _RoomCard extends StatelessWidget {
             child: expanded
                 ? _SeatsPanel(
               room: room,
+              canEdit: canEdit,
               onAddSeat: onAddSeat,
               onOccupant: onOccupant,
               onDelete: onDelete,
@@ -603,14 +1039,22 @@ class _RoomCard extends StatelessWidget {
 }
 
 class _RoomSummary extends StatelessWidget {
-  const _RoomSummary({required this.room, required this.onEdit});
+  const _RoomSummary({
+    required this.room,
+    required this.canEdit,
+    required this.onEdit,
+    required this.onDelete,
+  });
 
   final MessRoom room;
+  final bool canEdit;
   final VoidCallback onEdit;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
-    final perSeat = room.perSeat;
+    final perSeat = room.shownPerSeat;
+    final floorText = room.floor.trim().isEmpty ? '' : '${room.floor}  ·  ';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -640,18 +1084,32 @@ class _RoomSummary extends StatelessWidget {
                 ),
               ),
             ],
-            GestureDetector(
-              onTap: onEdit,
-              behavior: HitTestBehavior.opaque,
-              child: const Padding(
-                padding: EdgeInsets.all(6),
-                child: Icon(
-                  Icons.edit_outlined,
-                  size: 15,
-                  color: MessLifeColors.textSecondary,
+            if (canEdit) ...[
+              GestureDetector(
+                onTap: onEdit,
+                behavior: HitTestBehavior.opaque,
+                child: const Padding(
+                  padding: EdgeInsets.all(6),
+                  child: Icon(
+                    Icons.edit_outlined,
+                    size: 15,
+                    color: MessLifeColors.textSecondary,
+                  ),
                 ),
               ),
-            ),
+              GestureDetector(
+                onTap: onDelete,
+                behavior: HitTestBehavior.opaque,
+                child: const Padding(
+                  padding: EdgeInsets.all(6),
+                  child: Icon(
+                    Icons.delete_outline_rounded,
+                    size: 16,
+                    color: MessLifeColors.danger,
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 2),
@@ -671,7 +1129,7 @@ class _RoomSummary extends StatelessWidget {
                     fontSize: 11,
                   ),
                   children: [
-                    TextSpan(text: '${room.floor}  ·  '),
+                    TextSpan(text: floorText),
                     TextSpan(
                       text: '${room.occupiedCount}/${room.seats.length} occupied',
                       style: const TextStyle(
@@ -882,12 +1340,14 @@ class _ChevronButton extends StatelessWidget {
 class _SeatsPanel extends StatelessWidget {
   const _SeatsPanel({
     required this.room,
+    required this.canEdit,
     required this.onAddSeat,
     required this.onOccupant,
     required this.onDelete,
   });
 
   final MessRoom room;
+  final bool canEdit;
   final VoidCallback onAddSeat;
   final void Function(MessSeat seat) onOccupant;
   final void Function(MessSeat seat) onDelete;
@@ -899,39 +1359,53 @@ class _SeatsPanel extends StatelessWidget {
       child: Column(
         children: [
           const Divider(height: 1),
+          if (room.seats.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Text(
+                'No seats in this room yet',
+                style: TextStyle(
+                  color: MessLifeColors.textSecondary,
+                  fontSize: 12.5,
+                ),
+              ),
+            ),
           for (final seat in room.seats) ...[
             _SeatRow(
               seat: seat,
-              rent: room.perSeat,
+              rent: seat.rent > 0 ? seat.rent : room.shownPerSeat,
+              canEdit: canEdit,
               onOccupant: () => onOccupant(seat),
               onDelete: () => onDelete(seat),
             ),
             const Divider(height: 1),
           ],
-          InkWell(
-            onTap: onAddSeat,
-            child: const SizedBox(
-              width: double.infinity,
-              height: 46,
-              child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16),
-                child: Row(
-                  children: [
-                    Icon(Icons.add_rounded, size: 18, color: MessLifeColors.primary),
-                    SizedBox(width: 6),
-                    Text(
-                      'Add Seat',
-                      style: TextStyle(
-                        color: MessLifeColors.primary,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w800,
+          if (canEdit)
+            InkWell(
+              onTap: onAddSeat,
+              child: const SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    children: [
+                      Icon(Icons.add_rounded,
+                          size: 18, color: MessLifeColors.primary),
+                      SizedBox(width: 6),
+                      Text(
+                        'Add Seat',
+                        style: TextStyle(
+                          color: MessLifeColors.primary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -942,12 +1416,14 @@ class _SeatRow extends StatelessWidget {
   const _SeatRow({
     required this.seat,
     required this.rent,
+    required this.canEdit,
     required this.onOccupant,
     required this.onDelete,
   });
 
   final MessSeat seat;
   final int? rent;
+  final bool canEdit;
   final VoidCallback onOccupant;
   final VoidCallback onDelete;
 
@@ -1048,31 +1524,18 @@ class _SeatRow extends StatelessWidget {
               fontWeight: FontWeight.w800,
             ),
           ),
-          if (seat.photos > 0) ...[
+          if (canEdit) ...[
             const SizedBox(width: 8),
-            const Icon(
-              Icons.photo_camera_outlined,
-              size: 14,
-              color: MessLifeColors.textSecondary,
+            _MiniIconButton(
+              icon: seat.occupied
+                  ? Icons.person_remove_alt_1_outlined
+                  : Icons.person_add_alt_1_outlined,
+              onTap: onOccupant,
             ),
-            const SizedBox(width: 2),
-            Text(
-              '${seat.photos}',
-              style: const TextStyle(
-                color: MessLifeColors.textSecondary,
-                fontSize: 11,
-              ),
-            ),
+            const SizedBox(width: 6),
+            _MiniIconButton(
+                icon: Icons.delete_outline_rounded, onTap: onDelete),
           ],
-          const SizedBox(width: 8),
-          _MiniIconButton(
-            icon: seat.occupied
-                ? Icons.person_remove_alt_1_outlined
-                : Icons.person_add_alt_1_outlined,
-            onTap: onOccupant,
-          ),
-          const SizedBox(width: 6),
-          _MiniIconButton(icon: Icons.delete_outline_rounded, onTap: onDelete),
         ],
       ),
     );
@@ -1102,23 +1565,12 @@ class _MiniIconButton extends StatelessWidget {
   }
 }
 
-class _NameDialog extends StatefulWidget {
-  const _NameDialog({required this.seatLabel});
+/// Pick one of the mess's members who has no seat yet.
+class _MemberPickDialog extends StatelessWidget {
+  const _MemberPickDialog({required this.seatLabel, required this.options});
 
   final String seatLabel;
-
-  @override
-  State<_NameDialog> createState() => _NameDialogState();
-}
-
-class _NameDialogState extends State<_NameDialog> {
-  final _ctrl = TextEditingController();
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
+  final List<(String, String)> options; // (uid, name)
 
   @override
   Widget build(BuildContext context) {
@@ -1126,30 +1578,40 @@ class _NameDialogState extends State<_NameDialog> {
       backgroundColor: Colors.white,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       title: Text(
-        'Assign Seat ${widget.seatLabel}',
+        'Assign Seat $seatLabel',
         style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
       ),
-      content: TextField(
-        controller: _ctrl,
-        autofocus: true,
-        textCapitalization: TextCapitalization.words,
-        onSubmitted: (v) => Navigator.of(context).pop(v.trim()),
-        decoration: const InputDecoration(hintText: 'Member name'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            for (final o in options)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: CircleAvatar(
+                  backgroundColor: MessLifeColors.paleGreen,
+                  child: Text(
+                    o.$2.substring(0, 1).toUpperCase(),
+                    style: const TextStyle(
+                      color: MessLifeColors.primary,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                title: Text(
+                  o.$2,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                onTap: () => Navigator.of(context).pop(o.$1),
+              ),
+          ],
+        ),
       ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
-        ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
-          child: const Text(
-            'Assign',
-            style: TextStyle(
-              color: MessLifeColors.primary,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
         ),
       ],
     );

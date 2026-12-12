@@ -81,6 +81,10 @@ class _DailyScreenState extends State<DailyScreen> {
 
   int get _active => _paused ? 0 : _meals.where((m) => m.effective).length;
 
+  /// True after the mess's meal cutoff time (until midnight) for members.
+  /// Admin / managers are never locked.
+  bool get _locked => LiveMess.instance.mealsLocked;
+
   @override
   void initState() {
     super.initState();
@@ -155,6 +159,7 @@ class _DailyScreenState extends State<DailyScreen> {
   // ── Actions ──
 
   void _togglePause(bool value) {
+    if (_locked) return;
     setState(() {
       for (final m in _meals) {
         m.pickerOpen = false;
@@ -167,7 +172,7 @@ class _DailyScreenState extends State<DailyScreen> {
   }
 
   void _toggleMeal(_MealPlan m, bool value) {
-    if (_paused) return;
+    if (_paused || _locked) return;
     setState(() {
       if (m.pickerOpen) {
         // Tapping the switch again cancels: the state was never changed.
@@ -199,6 +204,7 @@ class _DailyScreenState extends State<DailyScreen> {
   }
 
   void _changeGuests(int index, int delta) {
+    if (_locked) return;
     final next = (_guests[index] + delta).clamp(0, _maxGuests);
     if (next == _guests[index]) return;
     _run(() => LiveMess.instance
@@ -286,6 +292,24 @@ class _DailyScreenState extends State<DailyScreen> {
       ];
     }
     return [
+      if (_locked) ...[
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: MessLifeColors.warningBackground,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: const Text(
+            'Meal changes are closed for today. They reopen at 12:00 AM.',
+            style: TextStyle(
+              color: MessLifeColors.warning,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+      ],
       _buildPlanCard(),
       const SizedBox(height: 18),
       const Padding(
@@ -369,6 +393,7 @@ class _DailyScreenState extends State<DailyScreen> {
                   _MealRow(
                     meal: m,
                     paused: _paused,
+                    locked: _locked,
                     onChanged: (v) => _toggleMeal(m, v),
                     onScope: (todayOnly) =>
                         _chooseScope(m, todayOnly: todayOnly),
@@ -489,7 +514,11 @@ class _DailyScreenState extends State<DailyScreen> {
               ],
             ),
           ),
-          _PillSwitch(value: _paused, onChanged: _togglePause),
+          _PillSwitch(
+            value: _paused,
+            enabled: !_locked,
+            onChanged: _togglePause,
+          ),
         ],
       ),
     );
@@ -870,19 +899,21 @@ class _MealRow extends StatelessWidget {
   const _MealRow({
     required this.meal,
     required this.paused,
+    required this.locked,
     required this.onChanged,
     required this.onScope,
   });
 
   final _MealPlan meal;
   final bool paused;
+  final bool locked;
   final ValueChanged<bool> onChanged;
   final ValueChanged<bool> onScope; // true = today only
 
   @override
   Widget build(BuildContext context) {
     final on = !paused && meal.effective;
-    final open = meal.pickerOpen && !paused;
+    final open = meal.pickerOpen && !paused && !locked;
 
     return AnimatedOpacity(
       duration: const Duration(milliseconds: 200),
@@ -948,7 +979,7 @@ class _MealRow extends StatelessWidget {
                 ),
                 _PillSwitch(
                   value: on,
-                  enabled: !paused,
+                  enabled: !paused && !locked,
                   onChanged: onChanged,
                 ),
               ],

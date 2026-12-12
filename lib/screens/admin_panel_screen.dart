@@ -806,6 +806,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           fullName: m.name,
           meals: m.meals,
           paid: m.paid,
+          cost: m.total,     // meals + rent + utility
+          balance: m.balance, // paid - total
           isYou: m.uid == _uid,
         ),
     ],
