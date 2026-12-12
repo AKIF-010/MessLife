@@ -21,6 +21,7 @@ enum _Stage { loading, guest, login, home }
 ///             signed out, used app -> LoginScreen
 ///             brand new / cleared  -> GuestDashboardScreen
 /// Logout:     always LoginScreen (never the guest dashboard)
+/// Account deleted: always GuestDashboardScreen (device treated as fresh)
 ///
 /// The home screen no longer depends on the login / registration screens
 /// calling back correctly: as soon as users/{uid}.onboarding_complete is true
@@ -33,6 +34,7 @@ class AppEntry extends StatefulWidget {
 
   static _AppEntryState? _current;
   static WidgetBuilder? _homeBuilder;
+  static bool _deleting = false;
 
   /// Call when login / verify / registration is finished: clears every screen
   /// above the root, shows the dashboard, and optionally opens [then] on top
@@ -51,6 +53,29 @@ class AppEntry extends StatefulWidget {
       );
     }
     if (then != null) nav.push(MaterialPageRoute(builder: then));
+  }
+
+  /// Call right before deleting the account. The sign-out that follows is then
+  /// NOT treated as a normal logout (which would show the login screen).
+  static void beginAccountDeletion() => _deleting = true;
+
+  /// Call when the deletion failed or was blocked (normal logout rules again).
+  static void endAccountDeletion() => _deleting = false;
+
+  /// After the account is deleted: forget this device and show the guest
+  /// dashboard. Returns false when AppEntry is not the root any more, so the
+  /// caller can fall back to pushing GuestDashboardScreen itself.
+  static bool goGuest(NavigatorState nav) {
+    _deleting = false;
+    final entry = _current;
+    if (entry == null) return false;
+    entry._wasSignedIn = false;
+    entry._profileSub?.cancel();
+    entry._profileSub = null;
+    SessionFlags.clear();
+    entry._show(_Stage.guest);
+    nav.popUntil((r) => r.isFirst);
+    return true;
   }
 
   @override
@@ -110,14 +135,16 @@ class _AppEntryState extends State<AppEntry> {
   void _watchProfile(User? u) {
     _profileSub?.cancel();
     _profileSub = null;
-    if (u == null) return;
+    if (u == null || AppEntry._deleting) return;
     _profileSub = FirebaseFirestore.instance
         .collection('users')
         .doc(u.uid)
         .snapshots()
         .listen((snap) {
       final done = snap.data()?['onboarding_complete'] == true;
-      if (!done || !mounted || _stage == _Stage.home) return;
+      if (!done || !mounted || _stage == _Stage.home || AppEntry._deleting) {
+        return;
+      }
       final current = AuthService.instance.currentUser;
       if (current == null || !AuthService.instance.isEmailTrusted(current)) {
         return;
@@ -155,8 +182,9 @@ class _AppEntryState extends State<AppEntry> {
       _wasSignedIn = true;
       SessionFlags.markSignedIn();
       if (external && _stage != _Stage.home) _resumeAfterExternalSignIn(u);
-    } else if (_wasSignedIn) {
+    } else if (_wasSignedIn && !AppEntry._deleting) {
       // logged out -> login screen, whatever was open
+      // (not while the account is being deleted: goGuest shows the guest screen)
       _wasSignedIn = false;
       if (!mounted) return;
       Navigator.of(context).popUntil((r) => r.isFirst);

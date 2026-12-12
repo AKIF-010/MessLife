@@ -8,6 +8,7 @@ import '../services/user_service.dart';
 import 'account_screen.dart';
 import 'admin_panel_screen.dart';
 import 'dashboard_screen.dart';
+import 'meal_sheet_screen.dart';
 import 'members_screen.dart';
 import 'monthly_summary_screen.dart';
 import 'rooms_seats_screen.dart';
@@ -18,6 +19,8 @@ import 'system_guide_screen.dart';
 import 'to_let_screen.dart';
 import '../widgets/busy_overlay.dart';
 import 'guest_dashboard_screen.dart';
+import 'login_screen.dart';
+import '../services/auth_flow.dart';
 
 /// Height of DashboardBottomNavigation. The menu stops above it so the
 /// bottom bar stays visible, as in the design.
@@ -25,14 +28,25 @@ const double _kNavHeight = 72;
 
 /// Opens the side menu. Call from the dashboard's menu (☰) button.
 /// [messName] is shown in the profile card ("Manager · <messName>").
-Future<void> showSideMenu(BuildContext context, {String? messName}) {
+///
+/// [fromAdminDashboard]: pass true from the admin dashboard so that Settings
+/// shows "Delete Mess". From the home screen leave it false (default): Settings
+/// opens with "Delete Mess" hidden.
+Future<void> showSideMenu(
+    BuildContext context, {
+      String? messName,
+      bool fromAdminDashboard = false,
+    }) {
   return showGeneralDialog<void>(
     context: context,
     barrierDismissible: true,
     barrierLabel: 'Close menu',
     barrierColor: Colors.transparent,
     transitionDuration: const Duration(milliseconds: 280),
-    pageBuilder: (_, _, _) => _SideMenuPanel(messName: messName),
+    pageBuilder: (_, _, _) => _SideMenuPanel(
+      messName: messName,
+      fromAdminDashboard: fromAdminDashboard,
+    ),
     transitionBuilder: (ctx, animation, _, child) {
       final curved = CurvedAnimation(
         parent: animation,
@@ -82,9 +96,15 @@ Future<void> showSideMenu(BuildContext context, {String? messName}) {
 }
 
 class _SideMenuPanel extends StatefulWidget {
-  const _SideMenuPanel({this.messName});
+  const _SideMenuPanel({
+    this.messName,
+    this.fromAdminDashboard = false,
+  });
 
   final String? messName;
+
+  /// true = opened from the admin dashboard (Settings shows Delete Mess).
+  final bool fromAdminDashboard;
 
   @override
   State<_SideMenuPanel> createState() => _SideMenuPanelState();
@@ -145,13 +165,18 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
 
   void _openAccount() => _open(const AccountScreen());
 
-  void _openSettings() => _open(const SettingsScreen());
+  /// Delete Mess is shown only when the menu was opened from the admin
+  /// dashboard; from the home screen it is hidden.
+  void _openSettings() =>
+      _open(SettingsScreen(showDeleteMess: widget.fromAdminDashboard));
 
   void _openToLet() => _open(const ToLetScreen());
 
   void _openMembers() => _open(const MembersScreen());
 
   void _openSharedInfo() => _open(const SharedInfoScreen());
+
+  void _openMealSheet() => _open(const MealSheetScreen());
 
   void _openMonthlySummary() => _open(const MonthlySummaryScreen());
 
@@ -168,10 +193,11 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
       return;
     }
 
+    // Plain login (no screen waiting for the result): after sign-in,
+    // AuthFlow checks the account and opens the right screen.
+    AuthFlow.abort();
     nav.pushAndRemoveUntil(
-      MaterialPageRoute(
-        builder: (_) => const GuestDashboardScreen(),
-      ),
+      MaterialPageRoute(builder: (_) => const LoginScreen()),
           (_) => false,
     );
   }
@@ -256,6 +282,11 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
                             icon: Icons.campaign_outlined,
                             label: 'Shared Info',
                             onTap: _openSharedInfo,
+                          ),
+                          _MenuItem(
+                            icon: Icons.table_chart_outlined,
+                            label: 'Meal Sheet',
+                            onTap: _openMealSheet,
                           ),
                           _MenuItem(
                             icon: Icons.description_outlined,

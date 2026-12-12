@@ -5,10 +5,6 @@
 // no posts, so the screen starts empty. Only the admin / managers manage posts
 // (Security Rules). The post's gender comes from the mess itself
 // (mess_public.gender_type), it is not chosen in the form.
-//
-// Every create / update / delete / publish toggle also refreshes the public
-// listing summary on mess_public (has_mess_listing, has_sublet_listing,
-// is_to_let_open, min_rent, max_rent) in the SAME batch (plan 3.2.ক / 23.9).
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -151,7 +147,6 @@ class _SeatOption {
     required this.seatLabel,
     required this.roomSeats,
     this.rent,
-    this.facilityKeys = const [],
   });
 
   final String roomId;
@@ -161,10 +156,6 @@ class _SeatOption {
   final String seatLabel;
   final int roomSeats;
   final int? rent;
-
-  /// Room-level + seat-level facility keys (plan 21.3), used to pre-select
-  /// the facilities in the form.
-  final List<String> facilityKeys;
 }
 
 class _Listing {
@@ -577,54 +568,6 @@ class _ToLetScreenState extends State<ToLetScreen> {
   DocumentReference<Map<String, dynamic>> _postRef(String id) =>
       _db.collection('to_let_posts').doc(id);
 
-  /// Plan 3.2.ক: the public listing summary on mess_public, written in the
-  /// same batch as the post so search never shows a stale state.
-  Map<String, dynamic> _summary(Iterable<_Listing> active) {
-    final list = active.toList();
-    final rents = [
-      for (final l in list)
-        if (l.rent != null) l.rent!.toDouble(),
-    ]..sort();
-    return {
-      'has_mess_listing': list.any((l) => l.isMess),
-      'has_sublet_listing': list.any((l) => !l.isMess),
-      'is_to_let_open': list.isNotEmpty,
-      'min_rent': rents.isEmpty ? null : rents.first,
-      'max_rent': rents.isEmpty ? null : rents.last,
-      'updated_at': _nowIso(),
-    };
-  }
-
-  /// Room-level + seat-level facility keys of the chosen seat (plan 21.3):
-  /// effective facilities = mess ∪ room ∪ seat.
-  Future<Set<String>> _roomSeatKeys(String? roomId, String? seatId) async {
-    final id = _messId;
-    if (id == null || roomId == null || roomId.isEmpty) return {};
-    try {
-      final d = await _db
-          .collection('messes')
-          .doc(id)
-          .collection('rooms')
-          .doc(roomId)
-          .get();
-      final m = d.data();
-      if (m == null) return {};
-      final out = <String>{
-        for (final k in (m['facility_keys'] as List? ?? const [])) '$k',
-      };
-      for (final raw in (m['seats'] as List? ?? const [])) {
-        if (raw is Map && '${raw['id']}' == seatId) {
-          out.addAll([
-            for (final k in (raw['facility_keys'] as List? ?? const [])) '$k',
-          ]);
-        }
-      }
-      return out;
-    } catch (_) {
-      return {};
-    }
-  }
-
   /// Vacant seats of this mess that are not posted yet.
   Future<List<_SeatOption>> _vacantSeats() async {
     final id = _messId;
@@ -632,12 +575,9 @@ class _ToLetScreenState extends State<ToLetScreen> {
     try {
       final snap =
       await _db.collection('messes').doc(id).collection('rooms').get();
-      // A seat is "taken" only by a live post; archived / filled posts free it.
       final used = {
         for (final l in _items)
-          if (l.seatId != null &&
-              const ['draft', 'active', 'paused'].contains(l.status))
-            l.seatId!,
+          if (l.seatId != null) l.seatId!,
       };
       final docs = snap.docs.toList()
         ..sort((a, b) => _n(a.data()['sort_order'])
@@ -648,26 +588,16 @@ class _ToLetScreenState extends State<ToLetScreen> {
         if (m['active'] == false) continue;
         final seatsRaw = m['seats'] as List? ?? const [];
         final fixed = m['fixed_rent'];
-        final roomKeys = [
-          for (final k in (m['facility_keys'] as List? ?? const [])) '$k',
-        ];
         for (final raw in seatsRaw) {
           if (raw is! Map) continue;
           final uid = raw['member_uid'] as String?;
           if (uid != null && uid.isNotEmpty) continue;
-          // v2.3 seat status: only "vacant" seats can be posted.
-          final st = raw['status'];
-          if (st != null && st != 'vacant') continue;
-          if (raw['vacant'] == false) continue;
           final seatId = '${raw['id'] ?? ''}';
           if (seatId.isEmpty || used.contains(seatId)) continue;
           var rent = _n(raw['rent']).round();
           if (rent <= 0 && fixed is num && seatsRaw.isNotEmpty) {
             rent = (fixed / seatsRaw.length).round();
           }
-          final seatKeys = [
-            for (final k in (raw['facility_keys'] as List? ?? const [])) '$k',
-          ];
           out.add(_SeatOption(
             roomId: d.id,
             roomName: '${m['name'] ?? ''}',
@@ -676,7 +606,6 @@ class _ToLetScreenState extends State<ToLetScreen> {
             seatLabel: '${raw['label'] ?? ''}',
             roomSeats: seatsRaw.length,
             rent: rent > 0 ? rent : null,
-            facilityKeys: {...roomKeys, ...seatKeys}.toList(),
           ));
         }
       }
@@ -719,9 +648,7 @@ class _ToLetScreenState extends State<ToLetScreen> {
       for (final k in (pub['facility_keys'] as List? ?? const [])) '$k',
     ];
     final own = l.facilityKeys;
-    // mess ∪ room ∪ seat (plan 21.3)
-    final inherited = await _roomSeatKeys(l.roomId, l.seatId);
-    final effective = {...messKeys, ...inherited, ...own}.toList();
+    final effective = {...messKeys, ...own}.toList();
 
     final shared = <String, dynamic>{
       'available_from': _monthKey(l.availableFrom),
@@ -744,12 +671,9 @@ class _ToLetScreenState extends State<ToLetScreen> {
     };
 
     final ok = await _run(() async {
-      final batch = _db.batch();
-      final DocumentReference<Map<String, dynamic>> ref =
-      isNew ? _db.collection('to_let_posts').doc() : _postRef(l.id);
-
       if (isNew) {
-        batch.set(ref, {
+        final ref = _db.collection('to_let_posts').doc();
+        await ref.set({
           'post_id': ref.id,
           'mess_id': messId,
           'area_id': pub['area_id'],
@@ -778,19 +702,8 @@ class _ToLetScreenState extends State<ToLetScreen> {
           ...shared,
         });
       } else {
-        batch.update(ref, shared);
+        await _postRef(l.id).update(shared);
       }
-
-      // Public listing summary (mess_public) — same batch.
-      final nextActive = [
-        ..._items.where((x) => x.id != ref.id && x.active),
-        if (isNew || l.active) l,
-      ];
-      batch.update(
-        _db.collection('mess_public').doc(messId),
-        _summary(nextActive),
-      );
-      await batch.commit();
     });
     if (ok) {
       _snack(isNew ? 'Listing published' : 'Listing saved');
@@ -799,48 +712,20 @@ class _ToLetScreenState extends State<ToLetScreen> {
   }
 
   Future<void> _toggleActive(_Listing l) async {
-    final messId = _messId;
-    if (messId == null) return;
     final turnOn = !l.active;
     final now = _nowIso();
-    final ok = await _run(() async {
-      final batch = _db.batch();
-      batch.update(_postRef(l.id), {
-        'status': turnOn ? 'active' : 'paused',
-        'active': turnOn,
-        if (turnOn && l.publishedAt == null) 'published_at': now,
-        'updated_at': now,
-      });
-      final nextActive = [
-        for (final x in _items)
-          if (x.id == l.id ? turnOn : x.active) x,
-      ];
-      batch.update(
-        _db.collection('mess_public').doc(messId),
-        _summary(nextActive),
-      );
-      await batch.commit();
-    });
+    final ok = await _run(() => _postRef(l.id).update({
+      'status': turnOn ? 'active' : 'paused',
+      'active': turnOn,
+      if (turnOn && l.publishedAt == null) 'published_at': now,
+      'updated_at': now,
+    }));
     if (ok) _snack(turnOn ? 'Listing published' : 'Listing unpublished');
     if (mounted) setState(() => _confirmDeleteId = null);
   }
 
   Future<void> _delete(_Listing l) async {
-    final messId = _messId;
-    if (messId == null) return;
-    final ok = await _run(() async {
-      final batch = _db.batch();
-      batch.delete(_postRef(l.id));
-      final nextActive = [
-        for (final x in _items)
-          if (x.id != l.id && x.active) x,
-      ];
-      batch.update(
-        _db.collection('mess_public').doc(messId),
-        _summary(nextActive),
-      );
-      await batch.commit();
-    });
+    final ok = await _run(() => _postRef(l.id).delete());
     if (ok) _snack('Listing deleted');
     if (mounted) setState(() => _confirmDeleteId = null);
   }
@@ -2026,8 +1911,7 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
   void _toggle(Set<String> set, String v) =>
       setState(() => set.contains(v) ? set.remove(v) : set.add(v));
 
-  /// Fill the room info from a real vacant seat of the mess, and pre-select
-  /// the facilities that room / seat already has (plan 21.3).
+  /// Fill the room info from a real vacant seat of the mess.
   void _pickSeat(_SeatOption o) {
     setState(() {
       if (_seatId == o.seatId) {
@@ -2042,12 +1926,6 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
       _floor.text = o.floor;
       if (o.rent != null) _rent.text = '${o.rent}';
       _seats = o.roomSeats.clamp(1, 6);
-
-      for (final k in o.facilityKeys) {
-        final label = _knownLabels[k];
-        if (label == null) continue; // unknown keys are still merged on save
-        (_kitchenOptions.contains(label) ? _kit : _fac).add(label);
-      }
     });
   }
 
@@ -2073,11 +1951,6 @@ class _ListingFormScreenState extends State<_ListingFormScreen> {
     }
     if (customs.any((f) => f.length > 30)) {
       _error('Custom facility names can be 30 characters at most.');
-      return;
-    }
-    // Plan 3.2.3: water / gas options are limited to 40 characters.
-    if (_water.join(', ').length > 40 || _fuel.join(', ').length > 40) {
-      _error('Water / cooking options can be 40 characters in total at most.');
       return;
     }
 

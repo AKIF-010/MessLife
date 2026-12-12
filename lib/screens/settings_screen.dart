@@ -1,19 +1,29 @@
 // File: lib/screens/settings_screen.dart
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
+import '../services/account_service.dart';
 import '../services/auth_flow.dart';
 import '../services/auth_service.dart';
+import '../services/mess_service.dart';
 import '../services/user_service.dart';
+import '../widgets/busy_overlay.dart';
 import '../widgets/phone_field.dart';
+import 'app_entry.dart';
 import 'bazar_screen.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
 import 'dashboard_screen.dart';
 import 'guest_dashboard_screen.dart';
+import 'home_screen.dart';
 import 'requests_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.showDeleteMess = false});
+
+  /// true ONLY when opened from the admin dashboard (Delete Mess is shown).
+  /// Everywhere else (home screen side menu, etc.) it stays hidden.
+  final bool showDeleteMess;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -98,6 +108,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // ── actions ──
 
   void _snack(String text) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(text)));
@@ -149,55 +160,169 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _deleteAccount() async {
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete account'),
-        content: const Text(
-          'Account deletion is not available in the app yet. '
-              'Please contact support to delete your account and data.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _logOut() async {
+  /// Asks the user to type [word] before a destructive action.
+  /// Cancel just closes the dialog.
+  Future<bool> _typedConfirm({
+    required String title,
+    required String message,
+    String word = 'DELETE',
+  }) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Log out?'),
-        content: const Text('You can sign in again any time.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(
-              foregroundColor: MessLifeColors.danger,
-            ),
-            child: const Text('Log out'),
-          ),
-        ],
+      builder: (_) => _TypedConfirmDialog(
+        title: title,
+        message: message,
+        word: word,
       ),
     );
-    if (ok != true) return;
+    return ok == true;
+  }
+
+  /// Password prompt for re-authentication. Cancel returns null.
+  Future<String?> _askPassword() async {
+    final pw = await showDialog<String>(
+      context: context,
+      builder: (_) => const _PasswordDialog(),
+    );
+    return (pw == null || pw.isEmpty) ? null : pw;
+  }
+
+  /// Firebase deletes an account only after a recent sign-in. Google users
+  /// confirm with the same in-app Google sign-in as the Login screen (no
+  /// browser); email users type their password. Cancelling is silent.
+  Future<bool> _reauthenticate(User user) async {
     try {
-      await AuthService.instance.signOut();
+      if (_isGoogle) {
+        final res = await AuthService.instance.signInWithGoogle();
+        if (res == null) return false; // user cancelled the picker
+        final now = AuthService.instance.currentUser;
+        if (now == null || now.uid != user.uid) {
+          // a different Google account was picked: leave it, ask to sign in again
+          await AuthService.instance.signOut();
+          _snack('That is a different account. Please sign in again.');
+          return false;
+        }
+        return true;
+      }
+      final pw = await _askPassword();
+      if (pw == null) return false; // Cancel in the password dialog
+      await user.reauthenticateWithCredential(
+        EmailAuthProvider.credential(email: user.email ?? '', password: pw),
+      );
+      return true;
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'popup-closed-by-user' ||
+          e.code == 'cancelled-popup-request' ||
+          e.code == 'canceled') {
+        return false; // user cancelled: show nothing
+      }
+      _snack(e.code == 'wrong-password' || e.code == 'invalid-credential'
+          ? 'Wrong password.'
+          : 'Could not confirm it is you. Try again.');
+      return false;
     } catch (_) {
-      if (mounted) _snack('Could not log out. Try again.');
+      _snack('Could not confirm it is you. Try again.');
+      return false;
+    }
+  }
+
+  Future<void> _deleteAccount() async {
+    final user = AuthService.instance.currentUser;
+    if (user == null) return;
+
+    // Grab the navigator NOW, before any waiting. While the account is being
+    // deleted the auth state changes and this screen may be rebuilt or
+    // removed, so looking the navigator up afterwards is unreliable.
+    final nav = AuthFlow.navKey.currentState ??
+        Navigator.of(context, rootNavigator: true);
+
+    final ok = await _typedConfirm(
+      title: 'Delete account?',
+      message: 'Your account and all your data will be permanently deleted. '
+          'If you are the admin of a mess, that mess and all of its data are '
+          'deleted too. This cannot be undone.',
+    );
+    if (!ok || !mounted) return;
+    if (!await _reauthenticate(user) || !mounted) return;
+
+    // The sign-out that follows is not a normal logout: AppEntry must not send
+    // the user to the login screen.
+    AppEntry.beginAccountDeletion();
+    try {
+      await Busy.run(() => AccountService.instance.deleteAccount(user));
+    } on AccountBlockedException catch (e) {
+      AppEntry.endAccountDeletion();
+      _snack(e.message);
+      return;
+    } on FirebaseException catch (e) {
+      AppEntry.endAccountDeletion();
+      _snack(e.code == 'permission-denied'
+          ? 'Not allowed. Publish the latest Firestore rules and try again.'
+          : 'Could not delete the account (${e.code}).');
+      return;
+    } catch (e) {
+      AppEntry.endAccountDeletion();
+      _snack('Could not delete the account: $e');
       return;
     }
+
+    // The MessLife account is gone. Sign out (it may already be signed out),
+    // stop any pending AuthFlow, then show the guest dashboard.
+    try {
+      await AuthService.instance.signOut();
+    } catch (_) {}
+    AuthFlow.abort();
+    if (!AppEntry.goGuest(nav)) {
+      nav.pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const GuestDashboardScreen()),
+            (_) => false,
+      );
+    }
+  }
+
+  Future<void> _deleteMess() async {
+    final user = AuthService.instance.currentUser;
+    if (user == null) return;
+
+    ({String id, String name})? mine;
+    try {
+      mine = await MessService.instance.adminMessOf(user.uid);
+    } catch (_) {
+      _snack('Could not check your mess. Check your connection.');
+      return;
+    }
+    if (mine == null) {
+      _snack('Only the admin of a mess can delete it.');
+      return;
+    }
+    final mess = mine;
+
+    final ok = await _typedConfirm(
+      title: 'Delete "${mess.name}"?',
+      message: 'The mess and ALL of its data (members, rooms, meals, bazar, '
+          'payments, chats) will be permanently deleted for everyone. '
+          'This cannot be undone.',
+    );
+    if (!ok || !mounted) return;
+
+    try {
+      await Busy.run(() => AccountService.instance.deleteMess(user.uid, mess.id));
+    } on AccountBlockedException catch (e) {
+      _snack(e.message);
+      return;
+    } on FirebaseException catch (e) {
+      _snack(e.code == 'permission-denied'
+          ? 'Not allowed. Publish the latest Firestore rules and try again.'
+          : 'Could not delete the mess (${e.code}).');
+      return;
+    } catch (e) {
+      _snack('Could not delete the mess: $e');
+      return;
+    }
+
+    // Back to the home screen (no mess any more).
     AuthFlow.navKey.currentState?.pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const GuestDashboardScreen()),
+      MaterialPageRoute(builder: (_) => const HomeScreen()),
           (_) => false,
     );
   }
@@ -297,45 +422,146 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     _NavRow(
                       icon: Icons.delete_outline_rounded,
                       title: 'Delete Account',
+                      subtitle: 'Removes your account and all your data',
                       danger: true,
                       onTap: _deleteAccount,
                     ),
                   ],
                 ),
-                const SizedBox(height: 18),
-                Material(
-                  color: MessLifeColors.dangerBackground,
-                  borderRadius: BorderRadius.circular(16),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(16),
-                    onTap: _logOut,
-                    child: const SizedBox(
-                      height: 56,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.logout_rounded,
-                              size: 20, color: MessLifeColors.danger),
-                          SizedBox(width: 8),
-                          Text(
-                            'Log out',
-                            style: TextStyle(
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w800,
-                              color: MessLifeColors.danger,
-                            ),
-                          ),
-                        ],
+                // Only when opened from the admin dashboard
+                // (showDeleteMess = true). Hidden everywhere else.
+                if (widget.showDeleteMess) ...[
+                  const _SectionLabel('MESS'),
+                  _CardGroup(
+                    children: [
+                      _NavRow(
+                        icon: Icons.home_work_outlined,
+                        title: 'Delete Mess',
+                        subtitle:
+                        'Admin only · removes the mess and all its data',
+                        danger: true,
+                        onTap: _deleteMess,
                       ),
-                    ),
+                    ],
                   ),
-                ),
+                ],
               ],
             ),
           ),
           DashboardBottomNavigation(selectedIndex: 0, onSelected: _onNav),
         ],
       ),
+    );
+  }
+}
+
+// ───────── Dialogs (each owns its own controller) ─────────
+
+/// "Type DELETE to confirm" dialog. Cancel closes it and returns false.
+class _TypedConfirmDialog extends StatefulWidget {
+  const _TypedConfirmDialog({
+    required this.title,
+    required this.message,
+    required this.word,
+  });
+
+  final String title;
+  final String message;
+  final String word;
+
+  @override
+  State<_TypedConfirmDialog> createState() => _TypedConfirmDialogState();
+}
+
+class _TypedConfirmDialogState extends State<_TypedConfirmDialog> {
+  final _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(widget.message),
+          const SizedBox(height: 14),
+          Text(
+            'Type ${widget.word} to confirm:',
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _ctrl,
+            autofocus: true,
+            textCapitalization: TextCapitalization.characters,
+            onChanged: (_) => setState(() {}),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: _ctrl.text.trim() == widget.word
+              ? () => Navigator.pop(context, true)
+              : null,
+          style: TextButton.styleFrom(
+            foregroundColor: MessLifeColors.danger,
+          ),
+          child: const Text('Delete'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Password prompt for re-authentication. Cancel closes it and returns null.
+class _PasswordDialog extends StatefulWidget {
+  const _PasswordDialog();
+
+  @override
+  State<_PasswordDialog> createState() => _PasswordDialogState();
+}
+
+class _PasswordDialogState extends State<_PasswordDialog> {
+  final _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Confirm your password'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        obscureText: true,
+        decoration: const InputDecoration(hintText: 'Password'),
+        onSubmitted: (v) => Navigator.pop(context, v),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context, _ctrl.text),
+          child: const Text('Continue'),
+        ),
+      ],
     );
   }
 }
