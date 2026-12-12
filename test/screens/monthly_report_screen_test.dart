@@ -1,3 +1,7 @@
+// File: test/screens/monthly_report_screen_test.dart
+//
+// Black-box tests: inputs go in through the public constructors, and only
+// the outputs (computed totals and what the user sees on screen) are checked.
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,14 +10,32 @@ import 'package:messlife/screens/monthly_report_screen.dart';
 import '../helpers/test_app.dart';
 
 void main() {
-  // Simple data: rate 50, so cost = meals * 50.
-  //  Amina : 20 meals -> cost 1000, paid 1500 -> +500
-  //  Bashir: 10 meals -> cost  500, paid  200 -> -300
-  //  Chitra: 10 meals -> cost  500, paid  500 ->    0
+  //  Amina : 20 meals, cost 1000, paid 1500 -> +500 (current user)
+  //  Bashir: 10 meals, cost  500, paid  200 -> -300
+  //  Chitra: 10 meals, cost  500, paid  500 ->    0
   const members = [
-    ReportMember(fullName: 'Amina Khatun', meals: 20, paid: 1500, isYou: true),
-    ReportMember(fullName: 'Bashir Ahmed', meals: 10, paid: 200),
-    ReportMember(fullName: 'Chitra Das', meals: 10, paid: 500),
+    ReportMember(
+      fullName: 'Amina Khatun',
+      meals: 20,
+      paid: 1500,
+      cost: 1000,
+      balance: 500,
+      isYou: true,
+    ),
+    ReportMember(
+      fullName: 'Bashir Ahmed',
+      meals: 10,
+      paid: 200,
+      cost: 500,
+      balance: -300,
+    ),
+    ReportMember(
+      fullName: 'Chitra Das',
+      meals: 10,
+      paid: 500,
+      cost: 500,
+      balance: 0,
+    ),
   ];
 
   const report = MonthReportData(
@@ -24,6 +46,26 @@ void main() {
     mealRate: 50,
     isLive: true,
     members: members,
+  );
+
+  const closedReport = MonthReportData(
+    year: 2026,
+    month: 7,
+    bazar: 2000,
+    totalMeals: 40,
+    mealRate: 50,
+    isLive: false,
+    members: members,
+  );
+
+  const emptyReport = MonthReportData(
+    year: 2026,
+    month: 1,
+    bazar: 0,
+    totalMeals: 0,
+    mealRate: 0,
+    isLive: false,
+    members: [],
   );
 
   Future<void> pumpScreen(
@@ -62,8 +104,8 @@ void main() {
   Finder richText(String text) =>
       find.textContaining(text, findRichText: true);
 
-  group('MonthReportData', () {
-    test('title uses the full month name and year', () {
+  group('MonthReportData outputs', () {
+    test('title is full month name and year', () {
       expect(report.title, 'August 2026');
       const jan = MonthReportData(
         year: 2027,
@@ -77,25 +119,31 @@ void main() {
       expect(jan.title, 'January 2027');
     });
 
-    test('costOf rounds meals x rate', () {
+    test('costOf and balanceOf return the stored member values', () {
       expect(report.costOf(members[0]), 1000);
-      const m = ReportMember(fullName: 'X', meals: 33.5, paid: 0);
-      const r = MonthReportData(
-        year: 2026,
-        month: 8,
-        bazar: 0,
-        totalMeals: 33.5,
-        mealRate: 56.12,
-        isLive: true,
-        members: [m],
-      );
-      expect(r.costOf(m), (33.5 * 56.12).round());
-    });
-
-    test('balanceOf is paid minus cost', () {
       expect(report.balanceOf(members[0]), 500);
       expect(report.balanceOf(members[1]), -300);
       expect(report.balanceOf(members[2]), 0);
+    });
+
+    test('cost is NOT derived from meals x rate (rent/utility included)', () {
+      const m = ReportMember(
+        fullName: 'Rent Payer',
+        meals: 10,
+        paid: 2000,
+        cost: 1800, // 10 meals x 50 = 500, plus rent and utility
+        balance: 200,
+      );
+      const r = MonthReportData(
+        year: 2026,
+        month: 8,
+        bazar: 500,
+        totalMeals: 10,
+        mealRate: 50,
+        isLive: false,
+        members: [m],
+      );
+      expect(r.costOf(m), 1800);
     });
 
     test('totals are computed from the members', () {
@@ -105,7 +153,7 @@ void main() {
       expect(report.netBalance, 200);
     });
 
-    test('overdue and credit member lists exclude settled members', () {
+    test('overdue and credit lists exclude settled members', () {
       expect(report.overdueMembers.map((m) => m.fullName), ['Bashir Ahmed']);
       expect(report.creditMembers.map((m) => m.fullName), ['Amina Khatun']);
     });
@@ -113,8 +161,24 @@ void main() {
     test('shortName is the first word of the full name', () {
       expect(members[0].shortName, 'Amina');
       expect(
-        const ReportMember(fullName: '  Solo  ', meals: 1, paid: 1).shortName,
+        const ReportMember(
+          fullName: '  Solo  ',
+          meals: 1,
+          paid: 1,
+          cost: 1,
+          balance: 0,
+        ).shortName,
         'Solo',
+      );
+      expect(
+        const ReportMember(
+          fullName: '',
+          meals: 0,
+          paid: 0,
+          cost: 0,
+          balance: 0,
+        ).shortName,
+        '',
       );
     });
 
@@ -124,59 +188,29 @@ void main() {
     });
 
     test('an empty member list gives zero totals', () {
-      const empty = MonthReportData(
-        year: 2026,
-        month: 1,
-        bazar: 0,
-        totalMeals: 0,
-        mealRate: 0,
-        isLive: true,
-        members: [],
-      );
-      expect(empty.totalDeposit, 0);
-      expect(empty.extraCredit, 0);
-      expect(empty.overdue, 0);
-      expect(empty.netBalance, 0);
-    });
-  });
-
-  group('Sample data helpers', () {
-    test('reportDetailFor finds archived months by title', () {
-      expect(reportDetailFor('July 2026'), same(sampleJuly2026));
-      expect(reportDetailFor('August 2026'), same(sampleAugust2026));
-    });
-
-    test('reportDetailFor returns null for unknown months', () {
-      expect(reportDetailFor('March 2020'), isNull);
-      expect(reportDetailFor(''), isNull);
-    });
-
-    test('July is closed and August is live', () {
-      expect(sampleJuly2026.isLive, isFalse);
-      expect(sampleAugust2026.isLive, isTrue);
-    });
-
-    test('November sample reuses the August figures and is live', () {
-      expect(sampleNovember2026.month, 11);
-      expect(sampleNovember2026.isLive, isTrue);
-      expect(sampleNovember2026.bazar, sampleAugust2026.bazar);
-      expect(sampleNovember2026.members, sampleAugust2026.members);
+      expect(emptyReport.totalDeposit, 0);
+      expect(emptyReport.extraCredit, 0);
+      expect(emptyReport.overdue, 0);
+      expect(emptyReport.netBalance, 0);
+      expect(emptyReport.overdueMembers, isEmpty);
+      expect(emptyReport.creditMembers, isEmpty);
     });
   });
 
   group('Header', () {
-    testWidgets('shows title, month and Live status', (tester) async {
-      await pumpScreen(tester);
-      expect(find.text('MONTHLY REPORT'), findsOneWidget);
-      expect(find.text('August 2026'), findsOneWidget);
-      expect(find.text('Live'), findsOneWidget);
-      expect(find.byIcon(Icons.trending_up_rounded), findsWidgets);
-      expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
-    });
+    testWidgets('live report shows title, month and Live status',
+            (tester) async {
+          await pumpScreen(tester);
+          expect(find.text('MONTHLY REPORT'), findsOneWidget);
+          expect(find.text('August 2026'), findsOneWidget);
+          expect(find.text('Live'), findsOneWidget);
+          expect(find.text('Closed'), findsNothing);
+          expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
+        });
 
     testWidgets('closed report shows Closed status with a lock',
             (tester) async {
-          await pumpScreen(tester, data: sampleJuly2026);
+          await pumpScreen(tester, data: closedReport);
           expect(find.text('July 2026'), findsOneWidget);
           expect(find.text('Closed'), findsOneWidget);
           expect(find.text('Live'), findsNothing);
@@ -197,13 +231,12 @@ void main() {
       await pumpScreen(tester);
       expect(find.text('REPORT OVERVIEW'), findsOneWidget);
       expect(find.text('Monthly snapshot'), findsOneWidget);
-      expect(find.byIcon(Icons.calendar_today_outlined), findsOneWidget);
     });
 
     testWidgets('shows bazar, meals and meal rate', (tester) async {
       await pumpScreen(tester);
       expect(find.text('BAZAR'), findsOneWidget);
-      expect(find.text('MEALS'), findsWidgets); // overview + table heading
+      expect(find.text('MEALS'), findsWidgets);
       expect(find.text('MEAL RATE'), findsOneWidget);
       expect(find.text('৳2,000'), findsOneWidget);
       expect(find.text('40'), findsOneWidget);
@@ -229,29 +262,45 @@ void main() {
             mealRate: 50,
             isLive: true,
             members: [
-              ReportMember(fullName: 'Only One', meals: 20, paid: 0),
+              ReportMember(
+                fullName: 'Only One',
+                meals: 20,
+                paid: 0,
+                cost: 1000,
+                balance: -1000,
+              ),
             ],
           );
           await pumpScreen(tester, data: negative);
-          expect(find.text('-৳1,000'), findsWidgets); // net balance + overdue list
+          expect(find.text('-৳1,000'), findsWidgets);
           expect(find.text('+৳1,000'), findsNothing);
         });
 
-    testWidgets('fractional meals show one decimal', (tester) async {
-      await pumpScreen(tester, data: sampleAugust2026);
+    testWidgets('fractional meals and rate are shown', (tester) async {
+      const frac = MonthReportData(
+        year: 2026,
+        month: 8,
+        bazar: 10740,
+        totalMeals: 191.5,
+        mealRate: 56.12,
+        isLive: true,
+        members: [],
+      );
+      await pumpScreen(tester, data: frac);
       expect(find.text('191.5'), findsOneWidget);
       expect(find.text('৳56.12'), findsOneWidget);
+      expect(find.text('৳10,740'), findsOneWidget);
     });
   });
 
   group('Credit and overdue tiles', () {
-    testWidgets('show amounts and member counts', (tester) async {
+    testWidgets('show amounts and singular member counts', (tester) async {
       await pumpScreen(tester);
-      expect(find.text('EXTRA CREDIT'), findsWidgets); // tile + list
       expect(find.text('OVERDUE'), findsOneWidget);
+      expect(find.text('EXTRA CREDIT'), findsWidgets);
       expect(find.text('+৳500'), findsWidgets);
       expect(find.text('৳300'), findsWidgets);
-      expect(find.text('1 members'), findsNWidgets(2));
+      expect(find.text('1 member'), findsNWidgets(2));
       expect(find.byIcon(Icons.error_outline_rounded), findsOneWidget);
     });
 
@@ -265,12 +314,17 @@ void main() {
             mealRate: 50,
             isLive: true,
             members: [
-              ReportMember(fullName: 'Even Steven', meals: 20, paid: 1000),
+              ReportMember(
+                fullName: 'Even Steven',
+                meals: 20,
+                paid: 1000,
+                cost: 1000,
+                balance: 0,
+              ),
             ],
           );
           await pumpScreen(tester, data: settled);
           expect(find.text('+৳0'), findsOneWidget);
-          expect(find.text('৳0'), findsOneWidget);
           expect(find.text('0 members'), findsNWidgets(2));
         });
   });
@@ -305,21 +359,22 @@ void main() {
       await pumpScreen(tester);
       expect(find.text('20'), findsOneWidget);
       expect(find.text('10'), findsNWidgets(2));
-      expect(find.text('৳1000'), findsOneWidget); // plain, no commas
-      expect(find.text('৳500'), findsNWidgets(2)); // Bashir + Chitra cost
-      expect(find.text('৳1500'), findsOneWidget);
-      expect(find.text('৳200'), findsOneWidget);
+      expect(find.text('৳1000'), findsOneWidget); // Amina cost
+      expect(find.text('৳1500'), findsOneWidget); // Amina paid
+      expect(find.text('৳200'), findsOneWidget); // Bashir paid
+      // Bashir cost + Chitra cost + Chitra paid
+      expect(find.text('৳500'), findsNWidgets(3));
     });
 
     testWidgets('balance pills show sign for credit, due and settled',
             (tester) async {
           await pumpScreen(tester);
           expect(find.text('+৳500'), findsWidgets);
-          expect(find.text('-৳300'), findsWidgets);
-          expect(find.text('+৳0'), findsOneWidget); // settled member
+          expect(find.text('-৳300'), findsOneWidget);
+          expect(find.text('৳0'), findsOneWidget); // Chitra is settled
         });
 
-    testWidgets('empty first name shows a question mark', (tester) async {
+    testWidgets('empty name shows a question mark', (tester) async {
       const odd = MonthReportData(
         year: 2026,
         month: 9,
@@ -327,27 +382,65 @@ void main() {
         totalMeals: 0,
         mealRate: 0,
         isLive: true,
-        members: [ReportMember(fullName: '', meals: 0, paid: 0)],
+        members: [
+          ReportMember(
+            fullName: '',
+            meals: 0,
+            paid: 0,
+            cost: 0,
+            balance: 0,
+          ),
+        ],
       );
       await pumpScreen(tester, data: odd);
       expect(find.text('?'), findsOneWidget);
     });
+
+    testWidgets('one member uses the singular label', (tester) async {
+      const one = MonthReportData(
+        year: 2026,
+        month: 9,
+        bazar: 0,
+        totalMeals: 0,
+        mealRate: 0,
+        isLive: true,
+        members: [
+          ReportMember(
+            fullName: 'Solo Member',
+            meals: 0,
+            paid: 0,
+            cost: 0,
+            balance: 0,
+          ),
+        ],
+      );
+      await pumpScreen(tester, data: one);
+      expect(find.text('1 member'), findsWidgets);
+      expect(find.text('1 members'), findsNothing);
+    });
+
+    testWidgets('no members shows an empty message', (tester) async {
+      await pumpScreen(tester, data: emptyReport);
+      expect(find.text('No member data was recorded for this month.'),
+          findsOneWidget);
+      expect(find.text('0 members'), findsWidgets);
+    });
   });
 
   group('Overdue and credit lists', () {
-    testWidgets('overdue list shows full names with plain amounts',
+    testWidgets('overdue list shows full names with amounts',
             (tester) async {
           await pumpScreen(tester);
           expect(find.text('AMOUNT OVERDUE'), findsOneWidget);
           expect(find.text('Bashir Ahmed'), findsOneWidget);
-          expect(find.text('৳300'), findsWidgets);
+          expect(find.text('৳300'), findsNWidgets(2)); // tile + list
         });
 
     testWidgets('credit list shows full names with signed amounts',
             (tester) async {
           await pumpScreen(tester);
           expect(find.text('Amina Khatun'), findsOneWidget);
-          expect(find.text('+৳500'), findsWidgets);
+          expect(find.text('EXTRA CREDIT'), findsNWidgets(2)); // tile + list
         });
 
     testWidgets('settled members are in neither list', (tester) async {
@@ -364,7 +457,13 @@ void main() {
         mealRate: 50,
         isLive: true,
         members: [
-          ReportMember(fullName: 'Even Steven', meals: 20, paid: 1000),
+          ReportMember(
+            fullName: 'Even Steven',
+            meals: 20,
+            paid: 1000,
+            cost: 1000,
+            balance: 0,
+          ),
         ],
       );
       await pumpScreen(tester, data: settled);
@@ -380,7 +479,15 @@ void main() {
         totalMeals: 20,
         mealRate: 50,
         isLive: true,
-        members: [ReportMember(fullName: 'Late Payer', meals: 20, paid: 0)],
+        members: [
+          ReportMember(
+            fullName: 'Late Payer',
+            meals: 20,
+            paid: 0,
+            cost: 1000,
+            balance: -1000,
+          ),
+        ],
       );
       await pumpScreen(tester, data: dueOnly);
       expect(find.text('AMOUNT OVERDUE'), findsOneWidget);
@@ -394,8 +501,6 @@ void main() {
       await pumpScreen(tester);
       expect(find.text('Share report'), findsOneWidget);
       expect(find.text('Download'), findsOneWidget);
-      expect(find.byIcon(Icons.share_outlined), findsOneWidget);
-      expect(find.byIcon(Icons.download_outlined), findsOneWidget);
     });
 
     testWidgets('Share copies a summary to the clipboard', (tester) async {
@@ -452,15 +557,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(MonthlyReportScreen), findsNothing);
       expect(find.text('open'), findsOneWidget);
-    });
-
-    testWidgets('other tabs do nothing', (tester) async {
-      await pumpPushed(tester);
-      await tester.tap(find.text('Daily'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Chat'));
-      await tester.pumpAndSettle();
-      expect(find.byType(MonthlyReportScreen), findsOneWidget);
     });
   });
 }

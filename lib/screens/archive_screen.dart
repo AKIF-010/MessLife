@@ -1,9 +1,11 @@
+// File: lib/screens/archive_screen.dart
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/auth_service.dart';
 import '../services/live_mess.dart';
 import 'dashboard_screen.dart';
 import 'monthly_report_screen.dart';
@@ -80,6 +82,8 @@ class _LedgerSum {
 /// "Past Reports" – opened from "View complete monthly report" on the dashboard.
 ///
 /// Realtime: closed (locked) months of THIS mess stream live from Firestore.
+/// Tapping a month loads that month's member_ledger + members and opens
+/// [MonthlyReportScreen] with real data.
 class ArchiveScreen extends StatefulWidget {
   const ArchiveScreen({super.key});
 
@@ -159,9 +163,9 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
     );
   }
 
-  // Closed month locked => ledger immutable, tai ekbar fetch + cache.
+  // A locked month's ledger is immutable, so fetch once and cache.
   Future<void> _loadLedger(String messId, String monthKey) async {
-    _ledgers[monthKey] = _LedgerSum.zero; // duplicate fetch thamate
+    _ledgers[monthKey] = _LedgerSum.zero; // prevents duplicate fetches
     try {
       final snap = await FirebaseFirestore.instance
           .collection('messes')
@@ -218,24 +222,107 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
     );
   }
 
-  void _openMonth(BuildContext context, MonthlyReport report) {
-    final detail = reportDetailFor(report.month);
-    if (detail == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text('${report.month}: report data not available yet')),
-      );
-      return;
+  /// First numeric value found under any of [keys].
+  static num? _pick(Map<String, dynamic> d, List<String> keys) {
+    for (final k in keys) {
+      final v = d[k];
+      if (v is num) return v;
     }
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => MonthlyReportScreen(report: detail)),
+    return null;
+  }
+
+  /// Loads the member ledger + member names of [m] and opens the report.
+  Future<void> _openMonth(_ClosedMonthData m) async {
+    final messId = _messId;
+    if (messId == null) return;
+    final nav = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(
+        child: CircularProgressIndicator(color: MessLifeColors.primary),
+      ),
     );
+
+    try {
+      final mess = FirebaseFirestore.instance.collection('messes').doc(messId);
+      final res = await Future.wait([
+        mess.collection('months').doc(m.key).collection('member_ledger').get(),
+        mess.collection('members').get(),
+      ]);
+      final ledger = res[0];
+      final members = res[1];
+
+      final names = <String, String>{
+        for (final d in members.docs)
+          d.id: ((d.data()['name'] as String?) ?? '').trim(),
+      };
+      final myUid = AuthService.instance.currentUser?.uid;
+
+      final list = <ReportMember>[];
+      for (final d in ledger.docs) {
+        final x = d.data();
+        final meals =
+        (_pick(x, ['meals', 'total_meals', 'meal_count']) ?? 0).toDouble();
+        final paid = (_pick(x, [
+          'paid',
+          'total_paid',
+          'deposit',
+          'total_deposit',
+        ]) ??
+            0)
+            .round();
+        final closing = _pick(x, ['closing_balance']);
+        final explicitCost = _pick(x, ['total_cost', 'cost']);
+        final balance =
+        (closing ?? (paid - (explicitCost ?? meals * m.mealRate))).round();
+        final cost = (explicitCost ?? (paid - balance)).round();
+        final name = (names[d.id] ?? '').isNotEmpty
+            ? names[d.id]!
+            : ((x['name'] as String?) ?? '').trim();
+        list.add(ReportMember(
+          fullName: name.isEmpty ? 'Member' : name,
+          meals: meals,
+          paid: paid,
+          cost: cost,
+          balance: balance,
+          isYou: d.id == myUid,
+        ));
+      }
+      list.sort((a, b) {
+        if (a.isYou != b.isYou) return a.isYou ? -1 : 1;
+        return a.fullName.toLowerCase().compareTo(b.fullName.toLowerCase());
+      });
+
+      final data = MonthReportData(
+        year: m.start.year,
+        month: m.start.month,
+        bazar: m.bazar,
+        totalMeals: m.meals,
+        mealRate: m.mealRate,
+        isLive: false,
+        members: list,
+      );
+
+      if (!mounted) return;
+      nav.pop(); // close loader
+      nav.push(MaterialPageRoute(
+        builder: (_) => MonthlyReportScreen(report: data),
+      ));
+    } catch (_) {
+      if (mounted) nav.pop(); // close loader
+      messenger.showSnackBar(
+        SnackBar(content: Text("Couldn't load ${liveMonthLabel(m.start)}")),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final live = LiveMess.instance.state;
-    final reports = [for (final m in _months) _toReport(m)];
+    final entries = [for (final m in _months) (m, _toReport(m))];
     final loadingList = live != null && _loading;
 
     return Theme(
@@ -250,7 +337,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
           backgroundColor: MessLifeColors.background,
           body: Column(
             children: [
-              _ArchiveHeader(monthCount: reports.length),
+              _ArchiveHeader(monthCount: entries.length),
               Expanded(
                 child: ScrollConfiguration(
                   behavior: ScrollConfiguration.of(context)
@@ -285,16 +372,16 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                             ),
                           ),
                         )
-                      else if (reports.isEmpty)
+                      else if (entries.isEmpty)
                         _EmptyArchive(
                           started: live == null
                               ? null
                               : liveMonthLabel(live.firstMonth),
                         ),
-                      for (final report in reports) ...[
+                      for (final e in entries) ...[
                         MonthlyReportCard(
-                          report: report,
-                          onTap: () => _openMonth(context, report),
+                          report: e.$2,
+                          onTap: () => _openMonth(e.$1),
                         ),
                         const SizedBox(height: 12),
                       ],
@@ -439,7 +526,7 @@ class _ArchiveHeader extends StatelessWidget {
                   border: Border.all(color: const Color(0x24FFFFFF)),
                 ),
                 child: Text(
-                  '$monthCount months',
+                  '$monthCount ${monthCount == 1 ? 'month' : 'months'}',
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 12.5,
