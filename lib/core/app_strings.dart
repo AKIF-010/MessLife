@@ -79,6 +79,10 @@ class AppStrings {
       'google': 'Google',
       'phone': 'Phone',
       'phoneSoon': 'Phone sign-in is coming soon',
+      'verifiedTitle': 'Email verified successfully!',
+      'verifiedBody': 'Your email is confirmed. Please sign in to continue setting up your account.',
+      'continueToLogin': 'Continue to Sign In',
+      'verifiedBanner': 'Email verified. Sign in to continue.',
 
       // ---- sign up (step 1 of 2) ----
       'signUpTitle': 'Create account',
@@ -254,6 +258,10 @@ class AppStrings {
       'google': 'Google',
       'phone': 'ফোন',
       'phoneSoon': 'ফোন সাইন-ইন শীঘ্রই আসছে',
+      'verifiedTitle': 'ইমেইল সফলভাবে যাচাই হয়েছে!',
+      'verifiedBody': 'আপনার ইমেইল নিশ্চিত হয়েছে। অ্যাকাউন্ট সেটআপ চালিয়ে যেতে সাইন ইন করুন।',
+      'continueToLogin': 'সাইন ইনে যান',
+      'verifiedBanner': 'ইমেইল যাচাই হয়েছে। চালিয়ে যেতে সাইন ইন করুন।',
 
       // ---- sign up (step 1 of 2) ----
       'signUpTitle': 'অ্যাকাউন্ট তৈরি করুন',

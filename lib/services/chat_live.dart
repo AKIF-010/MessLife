@@ -65,6 +65,8 @@ class ChatLive extends ChangeNotifier {
   String? _uid;
   String? _lastSync;
 
+  String? get myUid => _uid;
+
   static String directId(String a, String b) {
     final s = [a, b]..sort();
     return 'dm_${s[0]}_${s[1]}';

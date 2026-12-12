@@ -5,9 +5,11 @@ import '../core/app_colors.dart';
 import '../core/language_controller.dart';
 import '../services/auth_flow.dart';
 import '../widgets/common_widgets.dart';
-import 'app_entry.dart';
+import 'home_screen.dart';
 import 'create_mess_screen.dart';
 import 'find_mess/find_mess_screen.dart'; // the real map screen
+import 'join_with_code_screen.dart';
+
 // Keep using the placeholders (ComingSoonScreen etc.), but NOT the old
 // FindMessScreen placeholder: the real one above replaces it.
 import 'placeholder_screens.dart' hide FindMessScreen;
@@ -24,12 +26,17 @@ class GuestDashboardScreen extends StatelessWidget {
         required String reasonKey,
         WidgetBuilder? builder,
       }) async {
-    // Keep the navigator: this screen is replaced once the flow completes.
     final nav = Navigator.of(context);
     final ok = await AuthFlow.ensureReady(context, reasonKey: reasonKey);
-    if (ok) AppEntry.goHome(nav, then: builder);
+    if (!ok) return;
+    // পুরো stack বদলে Home দেখাও
+    nav.pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const HomeScreen()),
+          (_) => false,
+    );
+    // Create mess / Find mess খুলতে হলে Home এর উপরে খোলো
+    if (builder != null) nav.push(MaterialPageRoute(builder: builder));
   }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -124,8 +131,7 @@ class GuestDashboardScreen extends StatelessWidget {
                           onTap: () => _gated(
                             context,
                             reasonKey: 'reasonJoin',
-                            builder: (_) =>
-                            const ComingSoonScreen(titleKey: 'joinCode'),
+                            builder: (_) => const JoinWithCodeScreen(),
                           ),
                         ),
                         const SizedBox(height: 26),

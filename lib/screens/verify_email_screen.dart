@@ -1,3 +1,4 @@
+
 // File: lib/screens/verify_email_screen.dart
 import 'dart:async';
 
@@ -8,6 +9,7 @@ import '../core/app_colors.dart';
 import '../core/language_controller.dart';
 import '../services/auth_flow.dart';
 import '../services/auth_service.dart';
+import '../widgets/busy_overlay.dart';
 import '../widgets/common_widgets.dart';
 import 'login_screen.dart';
 
@@ -19,19 +21,24 @@ class VerifyEmailScreen extends StatefulWidget {
   State<VerifyEmailScreen> createState() => _VerifyEmailScreenState();
 }
 
-class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
+class _VerifyEmailScreenState extends State<VerifyEmailScreen>
+    with WidgetsBindingObserver {
   static const _cooldownSeconds = 60;
 
   Timer? _poll;
   Timer? _tick;
+  Timer? _auto;
   bool _checking = false;
   bool _manualLoading = false;
   bool _resending = false;
+  bool _verified = false;
+  String _verifiedEmail = '';
   int _cooldown = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _poll = Timer.periodic(
       const Duration(seconds: 4),
           (_) => _check(silent: true),
@@ -41,7 +48,16 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState s) {
+    if (s == AppLifecycleState.resumed && !_verified) {
+      _check(silent: true);
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _auto?.cancel();
     _poll?.cancel();
     _tick?.cancel();
     super.dispose();
@@ -55,8 +71,7 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       final user = await AuthService.instance.reloadUser();
       if (!mounted) return;
       if (user != null && AuthService.instance.isEmailTrusted(user)) {
-        _poll?.cancel();
-        await AuthFlow.advance();
+        _onVerified(user.email ?? '');
         return;
       }
       if (!silent) {
@@ -72,8 +87,28 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       }
     } finally {
       _checking = false;
-      if (mounted && _manualLoading) setState(() => _manualLoading = false);
+      if (mounted && _manualLoading) {
+        setState(() => _manualLoading = false);
+      }
     }
+  }
+
+  void _onVerified(String email) {
+    _poll?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _verified = true;
+      _verifiedEmail = email;
+    });
+    _auto = Timer(const Duration(seconds: 3), _goLogin);
+  }
+
+  Future<void> _goLogin() async {
+    _auto?.cancel();
+    try {
+      await Busy.run(() => AuthService.instance.signOut());
+    } catch (_) {}
+    AuthFlow.showLogin(email: _verifiedEmail, justVerified: true);
   }
 
   Future<void> _resend() async {
@@ -116,6 +151,57 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
     );
   }
 
+  Widget _successView(BuildContext context) => SafeArea(
+    child: Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 96,
+              height: 96,
+              decoration: const BoxDecoration(
+                color: AppColors.cardMint,
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.verified_rounded,
+                size: 52,
+                color: AppColors.primary,
+              ),
+            ),
+            const SizedBox(height: 22),
+            Text(
+              context.tr('verifiedTitle'),
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 22,
+                fontWeight: FontWeight.w800,
+                color: AppColors.dark,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              context.tr('verifiedBody'),
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13.5,
+                color: AppColors.muted,
+                height: 1.45,
+              ),
+            ),
+            const SizedBox(height: 28),
+            PrimaryButton(
+              label: context.tr('continueToLogin'),
+              onPressed: _goLogin,
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final email = AuthService.instance.currentUser?.email ?? '';
@@ -126,7 +212,9 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       },
       child: Scaffold(
         backgroundColor: Colors.white,
-        body: Column(
+        body: _verified
+            ? _successView(context)
+            : Column(
           children: [
             GradientHeader(
               child: HeaderTitleRow(
@@ -225,7 +313,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                                 _cooldown > 0
                                     ? context
                                     .tr('resendIn')
-                                    .replaceAll('{s}', '$_cooldown')
+                                    .replaceAll(
+                                  '{s}',
+                                  '$_cooldown',
+                                )
                                     : context.tr('resendEmail'),
                                 style: const TextStyle(
                                   color: AppColors.dark,

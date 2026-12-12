@@ -6,6 +6,7 @@ import '../core/app_colors.dart';
 import '../core/language_controller.dart';
 import '../services/auth_service.dart';
 import '../widgets/common_widgets.dart';
+import '../widgets/busy_overlay.dart';
 
 class ForgotPasswordScreen extends StatefulWidget {
   const ForgotPasswordScreen({super.key, this.initialEmail = ''});
@@ -33,10 +34,12 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     if (!_formKey.currentState!.validate()) return;
     setState(() => _loading = true);
     try {
-      await AuthService.instance.sendPasswordReset(_emailCtrl.text);
-      if (!mounted) return;
-      showAppSnack(context, context.tr('resetSent'), error: false);
-      Navigator.of(context).pop();
+      await Busy.run(() async {
+        await AuthService.instance.sendPasswordReset(_emailCtrl.text);
+        if (!mounted) return;
+        showAppSnack(context, context.tr('resetSent'), error: false);
+        Navigator.of(context).pop();
+      });
     } on FirebaseAuthException catch (e) {
       if (!mounted) return;
       showAppSnack(context, context.tr(authErrorKey(e.code)));

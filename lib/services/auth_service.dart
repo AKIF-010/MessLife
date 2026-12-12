@@ -1,4 +1,4 @@
-// File: lib/services/auth_service.dart
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:google_sign_in/google_sign_in.dart';
@@ -10,17 +10,19 @@ class AuthService {
 
   static const _rememberKey = 'remember_me';
   static const _seenKey = 'has_signed_in_before';
+  static const _pendingLogoutKey = 'pending_logout';
+  static const _savedEmailsKey = 'saved_emails';
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
   bool _googleInitialized = false;
 
   User? get currentUser => _auth.currentUser;
 
-  /// Google accounts are already verified; email/password accounts must verify.
+  // Google accounts are already verified; email/password accounts must verify.
   bool isEmailTrusted(User u) =>
       u.emailVerified || u.providerData.any((p) => p.providerId == 'google.com');
 
-  /// "google" or "email" (matches users/{uid}.auth_provider in the plan).
+  // "google" or "email" (matches users/{uid}.auth_provider in the plan).
   String providerOf(User u) =>
       u.providerData.any((p) => p.providerId == 'google.com')
           ? 'google'
@@ -60,6 +62,7 @@ class AuthService {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_rememberKey, remember);
     } catch (_) {}
+
     if (kIsWeb) {
       await _auth.setPersistence(
         remember ? Persistence.LOCAL : Persistence.SESSION,
@@ -67,12 +70,56 @@ class AuthService {
     }
   }
 
-  /// Call once at startup, after Firebase.initializeApp.
+  Future<List<String>> savedEmails() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      return p.getStringList(_savedEmailsKey) ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> saveEmail(String email) async {
+    final e = email.trim().toLowerCase();
+    if (e.isEmpty) return;
+    final p = await SharedPreferences.getInstance();
+    final list = [...(p.getStringList(_savedEmailsKey) ?? const <String>[])]
+      ..remove(e)
+      ..insert(0, e);
+    await p.setStringList(_savedEmailsKey, list.take(5).toList());
+  }
+
+  Future<void> forgetEmail(String email) async {
+    final p = await SharedPreferences.getInstance();
+    final list = [...(p.getStringList(_savedEmailsKey) ?? const <String>[])]
+      ..remove(email.trim().toLowerCase());
+    await p.setStringList(_savedEmailsKey, list);
+  }
+
+  Future<void> _setPendingLogout(bool v) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_pendingLogoutKey, v);
+    } catch (_) {}
+  }
+
+  // Call once at startup, after Firebase.initializeApp.
   Future<void> applyRememberPolicy() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      if (prefs.getBool(_pendingLogoutKey) ?? false) {
+        await signOut();
+        return;
+      }
+    } catch (_) {}
+
     if (kIsWeb || _auth.currentUser == null) return;
+
     try {
       final prefs = await SharedPreferences.getInstance();
       final remember = prefs.getBool(_rememberKey) ?? true;
+
       if (!remember) await signOut();
     } catch (_) {}
   }
@@ -83,20 +130,24 @@ class AuthService {
         bool remember = true,
       }) async {
     await _setRemember(remember);
+
     final cred = await _auth.signInWithEmailAndPassword(
       email: email.trim(),
       password: password,
     );
+
     await markSignedIn();
     return cred;
   }
 
   Future<UserCredential> createAccount(String email, String password) async {
     await _setRemember(true);
+
     final cred = await _auth.createUserWithEmailAndPassword(
       email: email.trim(),
       password: password,
     );
+
     await markSignedIn();
     return cred;
   }
@@ -108,39 +159,50 @@ class AuthService {
   Future<void> sendEmailVerification() async {
     final u = _auth.currentUser;
     if (u == null) return;
+
     await u.sendEmailVerification();
   }
 
-  /// Refreshes the user from the server. When the email just became verified,
-  /// the ID token is refreshed too (so Firestore rules see email_verified).
+  // Refreshes the user from the server. When the email just became verified,
+  // the ID token is refreshed too (so Firestore rules see email_verified).
   Future<User?> reloadUser() async {
     final u = _auth.currentUser;
     if (u == null) return null;
+
     await u.reload();
+
     final fresh = _auth.currentUser;
+
     if (fresh != null && fresh.emailVerified) {
       await fresh.getIdToken(true);
     }
+
     return fresh;
   }
 
-  /// Returns null if the user cancelled the Google dialog.
+  // Returns null if the user cancelled the Google dialog.
   Future<UserCredential?> signInWithGoogle() async {
     try {
       await _setRemember(true);
+
       if (kIsWeb) {
         final cred = await _auth.signInWithPopup(GoogleAuthProvider());
         await markSignedIn();
         return cred;
       }
+
       await _ensureGoogleInit();
+
       final account = await GoogleSignIn.instance.authenticate();
       final idToken = account.authentication.idToken;
+
       if (idToken == null) {
         throw FirebaseAuthException(code: 'google-no-token');
       }
+
       final credential = GoogleAuthProvider.credential(idToken: idToken);
       final cred = await _auth.signInWithCredential(credential);
+
       await markSignedIn();
       return cred;
     } on GoogleSignInException catch (e) {
@@ -151,20 +213,33 @@ class AuthService {
           e.code == 'cancelled-popup-request') {
         return null;
       }
+
       rethrow;
     }
   }
 
   Future<void> signOut() async {
-    await _auth.signOut();
-    if (!kIsWeb) {
-      await _ensureGoogleInit();
-      await GoogleSignIn.instance.signOut();
+    await _setPendingLogout(true);
+
+    try {
+      await _auth.signOut();
+    } catch (e) {
+      await _setPendingLogout(false);
+      rethrow;
     }
+
+    if (!kIsWeb) {
+      try {
+        await _ensureGoogleInit();
+        await GoogleSignIn.instance.signOut();
+      } catch (_) {}
+    }
+
+    await _setPendingLogout(false);
   }
 }
 
-/// Maps a Firebase error code to a key in AppStrings.
+// Maps a Firebase error code to a key in AppStrings.
 String authErrorKey(String code) {
   switch (code) {
     case 'invalid-credential':

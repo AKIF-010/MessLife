@@ -36,6 +36,27 @@ class AuthFlow {
   /// Why login is needed (shown as a banner on the Login screen).
   static String? get reasonKey => _reasonKey;
 
+  /// Verify শেষ হলে Login এ নিয়ে যায় (email আগে থেকে বসানো)
+  static void showLogin({String? email, bool justVerified = false}) {
+    final nav = navKey.currentState;
+    if (nav == null) return;
+
+    final route = MaterialPageRoute(
+      builder: (_) => LoginScreen(
+        initialEmail: email,
+        justVerified: justVerified,
+      ),
+    );
+
+    final anchor = _anchor;
+    if (anchor == null) {
+      nav.pushAndRemoveUntil(route, (_) => false);
+    } else {
+      nav.popUntil((r) => r == anchor || r.isFirst);
+      nav.push(route);
+    }
+  }
+
   /// What the signed-in user still has to do.
   static Future<AuthStep> resolveStep(User user, {required String locale}) async {
     if (!AuthService.instance.isEmailTrusted(user)) {
