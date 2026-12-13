@@ -236,7 +236,7 @@ class LiveMessState {
     return null;
   }
 
-  bool get iAmManager => me?.isManager ?? false;
+  bool get iAmManager => (me?.isManager ?? false) || (me?.isAdmin ?? false);
   bool get iAmAdmin => me?.isAdmin ?? false;
 
   /// First month that can ever hold data: the month the mess was created.
