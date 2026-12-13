@@ -2,7 +2,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:latlong2/latlong.dart';
 
-/// A mess listing stored in Firestore: collection `messes`.
+/// A public mess listing: collection `mess_public`.
 class Mess {
   Mess({
     required this.id,
@@ -22,7 +22,7 @@ class Mess {
   final String area;
   final LatLng position;
   final int rent;
-  final bool isToLet; // status == 'to_let'  (otherwise 'full')
+  final bool isToLet;
   final double rating;
   final int ratingCount;
   final int vacantSeats;
@@ -38,21 +38,27 @@ class Mess {
   static Mess? tryFromDoc(QueryDocumentSnapshot<Map<String, dynamic>> d) {
     try {
       final m = d.data();
-      if (m['isPublished'] == false) return null;
+      final dynamic gp = (m['position'] as Map)['geopoint'];
+      final position = gp is GeoPoint
+          ? LatLng(gp.latitude, gp.longitude)
+          : LatLng(
+        (gp['latitude'] as num).toDouble(),
+        (gp['longitude'] as num).toDouble(),
+      );
+      final images = m['mess_images'] as List?;
       return Mess(
         id: d.id,
-        name: (m['name'] ?? 'Unnamed mess').toString(),
-        area: (m['area'] ?? '').toString(),
-        position: LatLng(
-          (m['lat'] as num).toDouble(),
-          (m['lng'] as num).toDouble(),
-        ),
-        rent: (m['rent'] as num?)?.toInt() ?? 0,
-        isToLet: (m['status'] ?? 'to_let') == 'to_let',
-        rating: (m['rating'] as num?)?.toDouble() ?? 0,
-        ratingCount: (m['ratingCount'] as num?)?.toInt() ?? 0,
-        vacantSeats: (m['vacantSeats'] as num?)?.toInt() ?? 0,
-        photoUrl: m['photoUrl'] as String?,
+        name: (m['mess_name'] ?? 'Unnamed mess').toString(),
+        area: (m['area_name'] ?? '').toString(),
+        position: position,
+        rent: ((m['min_rent'] ?? m['default_rent']) as num?)?.toInt() ?? 0,
+        isToLet: m['is_to_let_open'] == true,
+        rating: (m['average_rating'] as num?)?.toDouble() ?? 0,
+        ratingCount: (m['review_count'] as num?)?.toInt() ?? 0,
+        vacantSeats: (m['available_seat_count'] as num?)?.toInt() ?? 0,
+        photoUrl: images == null || images.isEmpty
+            ? null
+            : images.first.toString(),
       );
     } catch (_) {
       return null; // skip malformed documents

@@ -13,6 +13,7 @@ import 'app_entry.dart';
 import 'bazar_screen.dart';
 import 'chats_screen.dart';
 import 'daily_screen.dart';
+import 'edit_profile_screen.dart';
 import 'dashboard_screen.dart';
 import 'guest_dashboard_screen.dart';
 import 'home_screen.dart';
@@ -21,8 +22,8 @@ import 'requests_screen.dart';
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, this.showDeleteMess = false});
 
-  /// true ONLY when opened from the admin dashboard (Delete Mess is shown).
-  /// Everywhere else (home screen side menu, etc.) it stays hidden.
+  /// No longer needed: the screen checks by itself whether the signed-in user
+  /// is the admin of a mess. Kept so existing callers still compile.
   final bool showDeleteMess;
 
   @override
@@ -32,6 +33,9 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   Map<String, dynamic>? _profile;
   bool _loadFailed = false;
+
+  /// true only for the admin of a mess (shows "Delete Mess").
+  bool _isMessAdmin = false;
 
   // Notification switches (keys match users/{uid}.notification_prefs).
   final Map<String, bool> _prefs = {
@@ -50,6 +54,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _load() async {
     final user = AuthService.instance.currentUser;
     if (user == null) return;
+
+    // Delete Mess is for the admin of a mess only.
+    MessService.instance.adminMessOf(user.uid).then((m) {
+      if (mounted) setState(() => _isMessAdmin = m != null);
+    }).catchError((_) {});
+
     try {
       final data = await UserService.instance.getUser(user.uid);
       if (!mounted) return;
@@ -327,6 +337,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  /// Edit Profile: reloads this screen's profile when something was saved.
+  Future<void> _openEditProfile() async {
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const EditProfileScreen()),
+    );
+    if (saved == true && mounted) {
+      setState(() {
+        _profile = null;
+        _loadFailed = false;
+      });
+      _load();
+    }
+  }
+
   void _onNav(int index) {
     Widget? target;
     switch (index) {
@@ -364,7 +388,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   name: _name,
                   occupation: _occupation.isNotEmpty ? _occupation : _email,
                   loading: _profile == null && !_loadFailed,
-                  onEdit: () => _snack('Edit profile is coming soon'),
+                  onEdit: _openEditProfile,
                 ),
                 const _SectionLabel('NOTIFICATIONS'),
                 _CardGroup(
@@ -410,7 +434,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       emoji: '📱',
                       title: 'Linked Phone',
                       subtitle: _phone,
-                      onTap: () => _snack('Changing your phone is coming soon'),
+                      onTap: _openEditProfile,
                     ),
                     _NavRow(
                       emoji: '📧',
@@ -428,9 +452,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ],
                 ),
-                // Only when opened from the admin dashboard
-                // (showDeleteMess = true). Hidden everywhere else.
-                if (widget.showDeleteMess) ...[
+                // Shown only when you are the admin of a mess; otherwise only
+                // Delete Account is visible.
+                if (_isMessAdmin) ...[
                   const _SectionLabel('MESS'),
                   _CardGroup(
                     children: [

@@ -21,6 +21,7 @@ import '../widgets/busy_overlay.dart';
 import 'guest_dashboard_screen.dart';
 import 'login_screen.dart';
 import '../services/auth_flow.dart';
+import 'find_mess/find_mess_screen.dart';
 
 /// Height of DashboardBottomNavigation. The menu stops above it so the
 /// bottom bar stays visible, as in the design.
@@ -152,6 +153,8 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
     messenger.showSnackBar(const SnackBar(content: Text('Coming soon')));
   }
 
+  void _openFindMess() => _open(const FindMessScreen());
+
   /// Closes the menu, then opens [page] on top of the dashboard.
   void _open(Widget page) {
     final nav = Navigator.of(context);
@@ -265,7 +268,7 @@ class _SideMenuPanelState extends State<_SideMenuPanel> {
                           _MenuItem(
                             icon: Icons.search_rounded,
                             label: 'Find a Mess',
-                            onTap: _soon,
+                            onTap: _openFindMess,
                           ),
                           const _SectionLabel('MY MESS'),
                           _MenuItem(

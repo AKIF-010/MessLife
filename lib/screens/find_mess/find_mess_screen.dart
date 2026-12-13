@@ -4,7 +4,9 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/mess.dart';
 import '../../services/location_service.dart';
@@ -13,11 +15,13 @@ import 'area_search_screen.dart';
 import 'fm_theme.dart';
 import 'location_permission_sheet.dart';
 import 'map_pins.dart';
+import 'mess_details_screen.dart';
 import 'mess_results_sheet.dart';
 
 enum _Mode { prompt, general, place, located }
 
-/// Find Mess: permission popup -> (allow | search manually | not now) -> map.
+/// Find Mess: map with mess pins. The permission popup shows only the first
+/// time, and only if location permission isn't already given.
 class FindMessScreen extends StatefulWidget {
   const FindMessScreen({super.key});
   @override
@@ -27,11 +31,13 @@ class FindMessScreen extends StatefulWidget {
 class _FindMessScreenState extends State<FindMessScreen> {
   static const _dhaka = LatLng(23.8103, 90.4125);
   static const _radiusKm = 3.0;
+  static const _allPinsKm = 600.0; // covers all of Bangladesh
+  static const _askedKey = 'find_mess_location_asked';
 
   final _map = MapController();
   final _extent = ValueNotifier<double>(0.40);
 
-  _Mode _mode = _Mode.prompt;
+  _Mode _mode = _Mode.general;
   bool _locating = false;
   bool _loading = false;
   bool _failed = false;
@@ -49,10 +55,8 @@ class _FindMessScreenState extends State<FindMessScreen> {
   @override
   void initState() {
     super.initState();
-    // If permission was already granted earlier, skip the popup.
-    LocationService.alreadyGranted().then((ok) {
-      if (ok && mounted && _mode == _Mode.prompt) _allow();
-    });
+    _loadAllPins();
+    _maybeShowPrompt();
   }
 
   @override
@@ -64,7 +68,38 @@ class _FindMessScreenState extends State<FindMessScreen> {
 
   // ---------------------------------------------------------------- actions
 
+  Future<void> _maybeShowPrompt() async {
+    try {
+      final p = await Geolocator.checkPermission();
+      if (p == LocationPermission.whileInUse ||
+          p == LocationPermission.always) {
+        return; // already given: no popup
+      }
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(_askedKey) ?? false) return; // asked before
+      await prefs.setBool(_askedKey, true);
+      if (mounted && _searchCenter == null) {
+        setState(() => _mode = _Mode.prompt);
+      }
+    } catch (_) {
+      // Stay on the map; the location button can still ask.
+    }
+  }
+
+  /// Pins shown as soon as the map opens, before any search.
+  Future<void> _loadAllPins() async {
+    try {
+      final list = await MessRepository.instance
+          .nearby(_dhaka, radiusKm: _allPinsKm);
+      if (!mounted || _searchCenter != null) return;
+      setState(() => _messes = list);
+    } catch (_) {
+      if (mounted) _snack('Could not load messes', null);
+    }
+  }
+
   Future<void> _allow() async {
+    if (_locating) return;
     setState(() => _locating = true);
     final r = await LocationService.locate();
     if (!mounted) return;
@@ -106,7 +141,10 @@ class _FindMessScreenState extends State<FindMessScreen> {
   void _notNow() => setState(() => _mode = _Mode.general);
 
   void _searchThisArea() {
-    setState(() => _showSearchHere = false);
+    setState(() {
+      _showSearchHere = false;
+      if (_mode == _Mode.general) _mode = _Mode.place;
+    });
     _load(_viewCenter, title: 'Mess in this area', subtitle: 'Map area');
   }
 
@@ -121,7 +159,8 @@ class _FindMessScreenState extends State<FindMessScreen> {
       _selectedId = null;
     });
     try {
-      final list = await MessRepository.instance.nearby(center, radiusKm: _radiusKm);
+      final list = await MessRepository.instance
+          .nearby(center, radiusKm: _radiusKm);
       if (!mounted || _searchCenter != center) return;
       setState(() {
         _messes = list;
@@ -148,25 +187,23 @@ class _FindMessScreenState extends State<FindMessScreen> {
   }
 
   void _openMess(Mess m) {
-    // TODO: push your mess details screen here, e.g. MessDetailsScreen(messId: m.id)
-    _snack('${m.name} — details screen not connected yet', null);
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => MessDetailsScreen(
+        messId: m.id,
+        distance: _user == null ? null : const Distance()(_user!, m.position),
+      ),
+    ));
   }
 
-  Future<void> _myLocationButton() async {
-    final u = _user;
-    if (u != null) {
-      _focus(u, 15);
-      _load(u, title: 'Mess Near You', subtitle: 'Near your location');
-    } else {
-      _allow();
-    }
-  }
+  /// The round button: always gets a fresh location.
+  void _myLocationButton() => _allow();
 
   /// Moves the map so [p] shows in the visible area ABOVE the results sheet.
   void _focus(LatLng p, double zoom) {
     final sheetOpen = _mode != _Mode.general;
     final h = MediaQuery.of(context).size.height;
-    final degPerPx = 360 / (256 * math.pow(2, zoom)) * math.cos(p.latitudeInRad);
+    final degPerPx =
+        360 / (256 * math.pow(2, zoom)) * math.cos(p.latitudeInRad);
     final shift = sheetOpen ? h * 0.19 * degPerPx : 0.0;
     _map.move(LatLng(p.latitude - shift, p.longitude), zoom);
   }
@@ -248,7 +285,10 @@ class _FindMessScreenState extends State<FindMessScreen> {
               builder: (context, e, _) => Positioned(
                 left: 16,
                 right: 16,
-                bottom: (sheetVisible ? h * e : 0) + 14,
+                bottom: (sheetVisible
+                    ? h * e
+                    : MediaQuery.of(context).padding.bottom) +
+                    14,
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -414,7 +454,7 @@ class _FindMessScreenState extends State<FindMessScreen> {
               width: 44,
               height: 44,
               child: GestureDetector(
-                onTap: () => _selectMess(m),
+                onTap: () => _openMess(m),
                 child: MessPin(mess: m, selected: m.id == _selectedId),
               ),
             ),

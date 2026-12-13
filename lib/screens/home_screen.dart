@@ -8,6 +8,7 @@ import '../services/auth_flow.dart';
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
 import '../widgets/common_widgets.dart';
+import 'activity_notices_screen.dart';
 import 'chats_screen.dart';
 import 'create_mess_screen.dart';
 import 'dashboard_screen.dart';
@@ -205,13 +206,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                     const SizedBox(width: 8),
+                    // Bell -> Activity & Notices (a user with no mess sees an
+                    // "not in a mess yet" message there).
                     HeaderIconButton(
                       icon: Icons.notifications_none_rounded,
-                      onTap: () => showAppSnack(
-                        context,
-                        context.tr('comingSoon'),
-                        error: false,
-                      ),
+                      onTap: () => _push(const ActivityNoticesScreen()),
                     ),
                     const SizedBox(width: 10),
                     // Top right: round profile picture -> Settings.
