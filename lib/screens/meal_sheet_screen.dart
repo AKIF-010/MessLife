@@ -1,10 +1,14 @@
 // File: lib/screens/meal_sheet_screen.dart
 //
-// Meal Sheet: the month's meals per day and the meal cost (meals x meal rate).
-//   * Admin / managers: all members' sheets (tap a member for the daily sheet).
-//   * Other members:    only their own sheet.
-// Data is LIVE from months/{MM_YYYY}/meals and months/{MM_YYYY}/expenses
-// (Final Plan v2.3 section 3.3), so nothing has to be generated or saved.
+// Meal Sheet: an Excel-style grid for one month.
+//   rows    = the days of the month
+//   columns = the meal slots this mess has switched on (1, 2 or 3 columns),
+//             then Guest (only if there are guests) and the day TOTAL
+//   bottom  = the month total
+// Admin / managers can tap a cell to change the number (current month only) and
+// can switch between members or look at "All" (read only). Every other member
+// sees only their own sheet, read only.
+// Data is LIVE from months/{MM_YYYY}/meals and months/{MM_YYYY}/expenses.
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -26,7 +30,13 @@ import 'requests_screen.dart';
 
 const _slotNames = ['breakfast', 'lunch', 'dinner'];
 const _slotShort = {'breakfast': 'BRE', 'lunch': 'LUN', 'dinner': 'DIN'};
+const _slotLong = {
+  'breakfast': 'Breakfast',
+  'lunch': 'Lunch',
+  'dinner': 'Dinner',
+};
 const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const _allKey = '__all__';
 
 double _num(dynamic v) => v is num ? v.toDouble() : 0.0;
 
@@ -85,6 +95,13 @@ class _Row {
   final List<_Day> days;
   final double meals;
   final int cost;
+
+  late final Map<int, _Day> byDay = {for (final d in days) d.date.day: d};
+
+  String get firstName {
+    final p = name.trim().split(RegExp(r'\s+'));
+    return p.isEmpty || p.first.isEmpty ? name : p.first;
+  }
 }
 
 class _SheetData {
@@ -102,12 +119,45 @@ class _SheetData {
   final List<_Row> rows;
   final List<String> slots; // slot columns to show
 
-  _Row? get me {
+  _Row? rowOf(String uid) {
     for (final r in rows) {
-      if (r.isMe) return r;
+      if (r.uid == uid) return r;
     }
     return null;
   }
+}
+
+/// The grid for one member (or for everybody added together).
+class _Grid {
+  _Grid({
+    required this.days,
+    required this.slotTotals,
+    required this.guestTotal,
+    required this.total,
+  });
+
+  final List<_Day?> days; // index 0 = day 1; null = nothing recorded
+  final Map<String, double> slotTotals;
+  final double guestTotal;
+  final double total;
+
+  bool get hasGuest => guestTotal > 0;
+}
+
+class _View {
+  _View({
+    required this.sel,
+    required this.row,
+    required this.rows,
+    required this.grid,
+    required this.title,
+  });
+
+  final String sel; // uid or _allKey
+  final _Row? row; // null when "All"
+  final List<_Row> rows;
+  final _Grid grid;
+  final String title;
 }
 
 // ───────── Screen ─────────
@@ -121,6 +171,7 @@ class MealSheetScreen extends StatefulWidget {
 
 class _MealSheetScreenState extends State<MealSheetScreen> {
   late DateTime _month;
+  String? _sel; // selected member uid, or _allKey
 
   String _subKey = '';
   final List<StreamSubscription<dynamic>> _subs = [];
@@ -130,6 +181,7 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
   bool _gotExp = false;
   Object? _error;
   bool _exporting = false;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -282,6 +334,7 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
       ));
     }
 
+    // one column per meal slot the mess has on (plus any slot with old data)
     return _SheetData(
       totalMeals: totalMeals,
       bazar: bazar.round(),
@@ -294,15 +347,215 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
     );
   }
 
+  int get _daysInMonth => DateTime(_month.year, _month.month + 1, 0).day;
+
+  _Grid _gridFor(List<_Row> rows, List<String> slots) {
+    final n = _daysInMonth;
+    final days = <_Day?>[];
+    final slotTotals = {for (final k in slots) k: 0.0};
+    var guestTotal = 0.0;
+    var total = 0.0;
+
+    for (var d = 1; d <= n; d++) {
+      var has = false;
+      final sum = {for (final k in _slotNames) k: 0.0};
+      var guest = 0.0;
+      var t = 0.0;
+      for (final r in rows) {
+        final day = r.byDay[d];
+        if (day == null) continue;
+        has = true;
+        for (final k in _slotNames) {
+          sum[k] = sum[k]! + (day.slots[k] ?? 0);
+        }
+        guest += day.guest;
+        t += day.total;
+      }
+      if (has) {
+        days.add(_Day(DateTime(_month.year, _month.month, d), sum, guest, t));
+        for (final k in slots) {
+          slotTotals[k] = slotTotals[k]! + sum[k]!;
+        }
+        guestTotal += guest;
+        total += t;
+      } else {
+        days.add(null);
+      }
+    }
+    return _Grid(
+      days: days,
+      slotTotals: slotTotals,
+      guestTotal: guestTotal,
+      total: total,
+    );
+  }
+
+  _View _viewOf(LiveMessState s, _SheetData data) {
+    var sel = _sel ?? s.myUid;
+    if (!s.iAmManager) sel = s.myUid;
+    if (sel != _allKey && data.rowOf(sel) == null) sel = s.myUid;
+
+    if (sel == _allKey) {
+      return _View(
+        sel: sel,
+        row: null,
+        rows: data.rows,
+        grid: _gridFor(data.rows, data.slots),
+        title: 'ALL MEMBERS',
+      );
+    }
+    final row = data.rowOf(sel);
+    final rows = row == null ? <_Row>[] : [row];
+    return _View(
+      sel: sel,
+      row: row,
+      rows: rows,
+      grid: _gridFor(rows, data.slots),
+      title: (row?.name ?? '').toUpperCase(),
+    );
+  }
+
+  bool _isCurrentMonth(LiveMessState s) =>
+      _month.year == s.monthStart.year && _month.month == s.monthStart.month;
+
+  // ───── editing (admin / managers only) ─────
+
+  Future<void> _onCell(
+      LiveMessState s,
+      _Row row,
+      int day,
+      String slot,
+      double current,
+      ) async {
+    final date = DateTime(_month.year, _month.month, day);
+    final value = await showDialog<double>(
+      context: context,
+      builder: (_) => Theme(
+        data: buildMessLifeTheme(),
+        child: _CellDialog(
+          title: '${row.name} · ${_slotLong[slot]}',
+          subtitle: '${_weekdays[date.weekday - 1]} $day · '
+              '${liveMonthLabel(_month)}',
+          initial: current,
+        ),
+      ),
+    );
+    if (value == null || value == current || !mounted) return;
+    await _saveCell(s, row, day, slot, value);
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  /// Writes one cell: the member's entry for that day, and the month's cached
+  /// total_mess_meals / meal_rate in the SAME transaction (Security Rules).
+  /// The member's guests of that day are kept.
+  Future<void> _saveCell(
+      LiveMessState s,
+      _Row row,
+      int day,
+      String slot,
+      double value,
+      ) async {
+    if (!s.monthDocExists) {
+      _toast('This month is still being set up. Try again in a moment.');
+      return;
+    }
+    final db = FirebaseFirestore.instance;
+    final messRef = db.collection('messes').doc(s.messId);
+    final base = messRef.collection('months').doc(s.monthKey);
+    final id = liveDateId(DateTime(_month.year, _month.month, day));
+    final mealsRef = base.collection('meals').doc(id);
+
+    setState(() => _saving = true);
+    try {
+      await db.runTransaction((tx) async {
+        final mess = (await tx.get(messRef)).data();
+        final monthSnap = await tx.get(base);
+        final daySnap = await tx.get(mealsRef);
+        if (!monthSnap.exists) {
+          throw StateError('This month is still being set up.');
+        }
+
+        final mm = daySnap.data()?['member_meals'];
+        final old = (mm is Map && mm[row.uid] is Map)
+            ? mm[row.uid] as Map
+            : null;
+
+        final slots = {
+          for (final k in _slotNames)
+            k: k == slot ? value : _num(old?[k]),
+        };
+        final guest = _num(old?['guest']);
+        final total = slots.values.fold<double>(0, (a, b) => a + b) + guest;
+        final oldTotal = old == null
+            ? 0.0
+            : (old['total'] is num
+            ? _num(old['total'])
+            : _slotNames.fold<double>(0, (a, k) => a + _num(old[k])) +
+            guest);
+
+        final entry = {
+          'breakfast': slots['breakfast'],
+          'lunch': slots['lunch'],
+          'dinner': slots['dinner'],
+          'guest': guest,
+          'total': total,
+          'source': row.isMe ? 'manual' : 'admin_override',
+        };
+
+        if (daySnap.exists) {
+          tx.update(mealsRef, {'member_meals.${row.uid}': entry});
+        } else {
+          tx.set(mealsRef, {
+            'date': id,
+            'is_locked': false,
+            'status': 'open',
+            'slots_snapshot': mess?['meal_slots'],
+            'member_meals': {row.uid: entry},
+          });
+        }
+
+        final delta = total - oldTotal;
+        if (delta != 0) {
+          final month = monthSnap.data() ?? const {};
+          final bazar = _num(month['total_bazar_cost']);
+          final newMeals =
+          (_num(month['total_mess_meals']) + delta).clamp(0.0, 1e9).toDouble();
+          final rate = newMeals > 0
+              ? double.parse((bazar / newMeals).toStringAsFixed(2))
+              : 0.0;
+          tx.update(base, {'total_mess_meals': newMeals, 'meal_rate': rate});
+        }
+      });
+    } on FirebaseException catch (e) {
+      _toast(e.code == 'permission-denied'
+          ? 'This month is closed or you cannot edit meals.'
+          : (e.message ?? "Couldn't save the meal"));
+    } catch (e) {
+      _toast("Couldn't save: $e");
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   // ───── PDF ─────
 
   String _tk(num v) => 'Tk ${v.round()}';
 
-  Future<void> _downloadPdf(LiveMessState s, _SheetData data) async {
+  Future<void> _downloadPdf(
+      LiveMessState s,
+      _SheetData data,
+      _View view,
+      ) async {
     if (_exporting) return;
     setState(() => _exporting = true);
     try {
-      final bytes = await _pdfBytes(s, data);
+      final bytes = await _pdfBytes(s, data, view);
       final tag = liveMonthLabel(_month).replaceAll(' ', '_');
       await Printing.sharePdf(bytes: bytes, filename: 'Meal_Sheet_$tag.pdf');
     } catch (e) {
@@ -312,34 +565,45 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
     }
   }
 
-  List<String> _dailyHeaders(List<String> slots, bool guests) => [
-    'Date',
-    for (final k in slots) _slotShort[k]!,
-    if (guests) 'Guest',
-    'Total',
-  ];
+  List<List<String>> _gridText(_Grid g, List<String> slots, bool guests) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final out = <List<String>>[];
+    for (var d = 1; d <= g.days.length; d++) {
+      final day = g.days[d - 1];
+      final date = DateTime(_month.year, _month.month, d);
+      final blank = day == null && date.isAfter(today);
+      out.add([
+        '${_weekdays[date.weekday - 1]} $d',
+        for (final k in slots) blank ? '' : _fmt(day?.slots[k] ?? 0),
+        if (guests) blank ? '' : _fmt(day?.guest ?? 0),
+        blank ? '' : _fmt(day?.total ?? 0),
+      ]);
+    }
+    out.add([
+      'TOTAL',
+      for (final k in slots) _fmt(g.slotTotals[k] ?? 0),
+      if (guests) _fmt(g.guestTotal),
+      _fmt(g.total),
+    ]);
+    return out;
+  }
 
-  List<List<String>> _dailyData(
-      List<_Day> days,
-      List<String> slots,
-      bool guests,
-      ) =>
-      [
-        for (final d in days)
-          [
-            '${_weekdays[d.date.weekday - 1]} ${d.date.day}',
-            for (final k in slots) _fmt(d.slots[k] ?? 0),
-            if (guests) _fmt(d.guest),
-            _fmt(d.total),
-          ],
-      ];
-
-  Future<Uint8List> _pdfBytes(LiveMessState s, _SheetData data) async {
+  Future<Uint8List> _pdfBytes(
+      LiveMessState s,
+      _SheetData data,
+      _View view,
+      ) async {
     final doc = pw.Document();
     final label = liveMonthLabel(_month);
-    final me = data.me;
-    final days = me?.days ?? const <_Day>[];
-    final guests = days.any((d) => d.guest > 0);
+    final g = view.grid;
+    final guests = g.hasGuest;
+    final headers = [
+      'Date',
+      for (final k in data.slots) _slotShort[k]!,
+      if (guests) 'Guest',
+      'Total',
+    ];
 
     doc.addPage(
       pw.MultiPage(
@@ -364,10 +628,6 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
               const pw.TextStyle(fontSize: 9, color: PdfColors.grey500)),
         ),
         build: (c) => [
-          pw.Text('MESS STATS',
-              style:
-              pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
-          pw.SizedBox(height: 6),
           pw.TableHelper.fromTextArray(
             headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold),
             headers: const ['Total Meals', 'Meal Rate', 'Total Bazar'],
@@ -379,39 +639,20 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
               ],
             ],
           ),
-          pw.SizedBox(height: 18),
-          if (s.iAmManager) ...[
-            pw.Text('ALL MEMBERS',
-                style: pw.TextStyle(
-                    fontSize: 12, fontWeight: pw.FontWeight.bold)),
-            pw.SizedBox(height: 6),
-            pw.TableHelper.fromTextArray(
-              headerStyle: pw.TextStyle(
-                  fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-              headerDecoration:
-              const pw.BoxDecoration(color: PdfColors.blue900),
-              cellAlignment: pw.Alignment.centerLeft,
-              headers: const ['Name', 'Meals', 'Meal Cost'],
-              data: [
-                for (final r in data.rows)
-                  [r.name, _fmt(r.meals), _tk(r.cost)],
-              ],
-            ),
-            pw.SizedBox(height: 18),
-          ],
-          pw.Text('MY MEAL SHEET - ${label.toUpperCase()}',
+          pw.SizedBox(height: 16),
+          pw.Text(view.title,
               style:
               pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
           pw.SizedBox(height: 6),
-          if (days.isEmpty)
-            pw.Text('No meals recorded this month.',
-                style: const pw.TextStyle(fontSize: 11))
-          else
-            pw.TableHelper.fromTextArray(
-              headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold),
-              headers: _dailyHeaders(data.slots, guests),
-              data: _dailyData(days, data.slots, guests),
-            ),
+          pw.TableHelper.fromTextArray(
+            headerStyle: pw.TextStyle(
+                fontWeight: pw.FontWeight.bold, color: PdfColors.white),
+            headerDecoration:
+            const pw.BoxDecoration(color: PdfColors.blue900),
+            cellAlignment: pw.Alignment.center,
+            headers: headers,
+            data: _gridText(g, data.slots, guests),
+          ),
           pw.SizedBox(height: 14),
           pw.Text(
             'Generated on ${DateTime.now().toString().split('.').first}',
@@ -424,76 +665,15 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
     return doc.save();
   }
 
-  void _toast(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg)));
-  }
-
-  // ───── member detail ─────
-
-  void _showMember(_Row r, _SheetData data) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
-      ),
-      builder: (ctx) => Theme(
-        data: buildMessLifeTheme(),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(ctx).height * 0.82,
-          ),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 22),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: MessLifeColors.mint,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  r.name,
-                  style: const TextStyle(
-                    color: MessLifeColors.textPrimary,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                _summaryPair(r),
-                const SizedBox(height: 12),
-                _dailyTable(r.days, data.slots),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   // ───── build ─────
 
   @override
   Widget build(BuildContext context) {
     final s = LiveMess.instance.state;
-    final inRange = s != null;
     final canPrev =
-        inRange && s.monthIsInRange(DateTime(_month.year, _month.month - 1));
+        s != null && s.monthIsInRange(DateTime(_month.year, _month.month - 1));
     final canNext =
-        inRange && s.monthIsInRange(DateTime(_month.year, _month.month + 1));
+        s != null && s.monthIsInRange(DateTime(_month.year, _month.month + 1));
 
     return Theme(
       data: buildMessLifeTheme(),
@@ -546,7 +726,18 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
     if (!_gotMeals || !_gotExp) return const _Spinner();
 
     final data = _compute(s);
-    final me = data.me;
+    if (data.slots.isEmpty) {
+      return const _Notice(
+        icon: Icons.no_meals_outlined,
+        text: 'No meal slots are on. The admin can turn on breakfast, lunch '
+            'or dinner in the mess settings.',
+      );
+    }
+    final view = _viewOf(s, data);
+    final editable = s.iAmManager && view.row != null && _isCurrentMonth(s);
+
+    final meals = view.rows.fold<double>(0, (a, r) => a + r.meals);
+    final cost = view.rows.fold<int>(0, (a, r) => a + r.cost);
 
     return ScrollConfiguration(
       behavior: ScrollConfiguration.of(context).copyWith(overscroll: false),
@@ -556,13 +747,15 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
         children: [
           _statsCard(data),
           const SizedBox(height: 12),
-          _pdfButton(s, data),
-          const SizedBox(height: 14),
-          if (me != null) _myCard(me, data),
+          _pdfButton(s, data, view),
           if (s.iAmManager) ...[
             const SizedBox(height: 14),
-            _allMembersCard(data),
+            _memberChips(data, view),
           ],
+          const SizedBox(height: 14),
+          _summaryPair(meals, cost),
+          const SizedBox(height: 14),
+          _gridCard(s, data, view, editable: editable),
         ],
       ),
     );
@@ -636,7 +829,7 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
     );
   }
 
-  Widget _pdfButton(LiveMessState s, _SheetData d) {
+  Widget _pdfButton(LiveMessState s, _SheetData d, _View v) {
     if (_exporting) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 10),
@@ -646,7 +839,7 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
       );
     }
     return OutlinedButton.icon(
-      onPressed: () => _downloadPdf(s, d),
+      onPressed: () => _downloadPdf(s, d, v),
       icon: const Icon(Icons.picture_as_pdf_outlined, size: 18),
       label: const Text('Download PDF'),
       style: OutlinedButton.styleFrom(
@@ -662,15 +855,58 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
     );
   }
 
-  Widget _summaryPair(_Row r) {
+  /// Admin / managers: pick whose sheet to see ("All" = everybody added up).
+  Widget _memberChips(_SheetData d, _View v) {
+    final items = <(String, String)>[
+      (_allKey, 'All'),
+      for (final r in d.rows) (r.uid, r.isMe ? 'You' : r.firstName),
+    ];
+    return SizedBox(
+      height: 38,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: items.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (_, i) {
+          final it = items[i];
+          final on = v.sel == it.$1;
+          return GestureDetector(
+            onTap: () => setState(() => _sel = it.$1),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 150),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              decoration: BoxDecoration(
+                color: on ? MessLifeColors.primary : Colors.white,
+                borderRadius: BorderRadius.circular(99),
+                border: Border.all(
+                  color: on ? MessLifeColors.primary : MessLifeColors.border,
+                ),
+              ),
+              child: Text(
+                it.$2,
+                style: TextStyle(
+                  color: on ? Colors.white : MessLifeColors.textPrimary,
+                  fontSize: 13,
+                  fontWeight: on ? FontWeight.w800 : FontWeight.w600,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _summaryPair(double meals, int cost) {
     return Row(
       children: [
         Expanded(
           child: FinanceCell(
             label: 'MEALS',
-            amount: _fmt(r.meals),
+            amount: _fmt(meals),
             caption: 'This month',
-            background: MessLifeColors.alternateSurface,
+            background: Colors.white,
             amountColor: MessLifeColors.navy,
           ),
         ),
@@ -678,7 +914,7 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
         Expanded(
           child: FinanceCell(
             label: 'MEAL COST',
-            amount: _taka(r.cost),
+            amount: _taka(cost),
             caption: 'Meals × meal rate',
             background: MessLifeColors.mintTint,
             amountColor: MessLifeColors.primary,
@@ -689,9 +925,176 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
     );
   }
 
-  Widget _card({required Widget child}) {
+  // ───── the Excel-style grid ─────
+
+  Widget _gridCard(
+      LiveMessState s,
+      _SheetData data,
+      _View view, {
+        required bool editable,
+      }) {
+    final g = view.grid;
+    final slots = data.slots;
+    final guests = g.hasGuest;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+
+    Widget cell(
+        Widget child, {
+          double height = 40,
+          Color? bg,
+          VoidCallback? onTap,
+        }) =>
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: Container(
+            height: height,
+            color: bg,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: child,
+          ),
+        );
+
+    Widget text(
+        String t, {
+          bool head = false,
+          bool bold = false,
+          Color? color,
+        }) =>
+        Text(
+          t,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: color ??
+                (head
+                    ? MessLifeColors.textSecondary
+                    : MessLifeColors.textPrimary),
+            fontSize: head ? 10 : 13.5,
+            letterSpacing: head ? 0.6 : 0,
+            fontWeight: head || bold ? FontWeight.w800 : FontWeight.w600,
+          ),
+        );
+
+    final muted = MessLifeColors.textSecondary.withValues(alpha: 0.55);
+
+    final headRow = TableRow(
+      decoration: const BoxDecoration(color: MessLifeColors.paleGreen),
+      children: [
+        cell(text('DATE', head: true), height: 36),
+        for (final k in slots)
+          cell(text(_slotShort[k]!, head: true), height: 36),
+        if (guests) cell(text('GUEST', head: true), height: 36),
+        cell(text('TOTAL', head: true), height: 36),
+      ],
+    );
+
+    final bodyRows = <TableRow>[];
+    for (var d = 1; d <= g.days.length; d++) {
+      final day = g.days[d - 1];
+      final date = DateTime(_month.year, _month.month, d);
+      final isToday = date == today;
+      final future = date.isAfter(today);
+
+      bodyRows.add(TableRow(
+        decoration: BoxDecoration(
+          color: isToday ? MessLifeColors.mintTint : Colors.white,
+        ),
+        children: [
+          cell(
+            Text.rich(
+              TextSpan(
+                text: '$d',
+                style: TextStyle(
+                  color: isToday
+                      ? MessLifeColors.primary
+                      : MessLifeColors.textPrimary,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                ),
+                children: [
+                  TextSpan(
+                    text: '  ${_weekdays[date.weekday - 1]}',
+                    style: const TextStyle(
+                      color: MessLifeColors.textSecondary,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          for (final k in slots)
+            _valueCell(
+              cell: cell,
+              text: text,
+              value: day?.slots[k] ?? 0,
+              blank: day == null && future,
+              muted: muted,
+              onTap: editable && (s.slots[k] ?? false)
+                  ? () => _onCell(s, view.row!, d, k, day?.slots[k] ?? 0)
+                  : null,
+            ),
+          if (guests)
+            cell(
+              text(
+                _fmt(day?.guest ?? 0),
+                color: (day?.guest ?? 0) > 0
+                    ? MessLifeColors.primary
+                    : muted,
+              ),
+            ),
+          cell(
+            text(
+              day == null && future ? '' : _fmt(day?.total ?? 0),
+              bold: true,
+              color: (day?.total ?? 0) > 0 ? MessLifeColors.navy : muted,
+            ),
+            bg: isToday
+                ? const Color(0xFFD9F1E5)
+                : MessLifeColors.alternateSurface,
+          ),
+        ],
+      ));
+    }
+
+    final footRow = TableRow(
+      decoration: const BoxDecoration(color: MessLifeColors.mintTint),
+      children: [
+        cell(
+          text('TOTAL', bold: true, color: MessLifeColors.textPrimary),
+          height: 44,
+        ),
+        for (final k in slots)
+          cell(
+            text(_fmt(g.slotTotals[k] ?? 0),
+                bold: true, color: MessLifeColors.primary),
+            height: 44,
+          ),
+        if (guests)
+          cell(
+            text(_fmt(g.guestTotal), bold: true, color: MessLifeColors.primary),
+            height: 44,
+          ),
+        cell(
+          text(_fmt(g.total), bold: true, color: MessLifeColors.primary),
+          height: 44,
+        ),
+      ],
+    );
+
+    final hint = editable
+        ? 'Tap a cell to change the number.'
+        : s.iAmManager && view.sel == _allKey
+        ? 'All members added together. Pick a member to edit.'
+        : s.iAmManager && !_isCurrentMonth(s)
+        ? 'Past months are read only.'
+        : 'Only the admin or a manager can change meals.';
+
     return Container(
-      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
@@ -704,329 +1107,232 @@ class _MealSheetScreenState extends State<MealSheetScreen> {
           ),
         ],
       ),
-      child: child,
-    );
-  }
-
-  Widget _myCard(_Row me, _SheetData d) {
-    return _card(
+      clipBehavior: Clip.antiAlias,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              const DecoratedBox(
-                decoration: BoxDecoration(
-                  color: MessLifeColors.primary,
-                  borderRadius: BorderRadius.all(Radius.circular(4)),
-                ),
-                child: SizedBox(width: 4, height: 16),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                'MY MEAL SHEET — ${liveMonthLabel(_month).toUpperCase()}',
-                style: const TextStyle(
-                  color: MessLifeColors.textPrimary,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 0.7,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          _summaryPair(me),
-          const SizedBox(height: 12),
-          _dailyTable(me.days, d.slots),
-        ],
-      ),
-    );
-  }
-
-  Widget _allMembersCard(_SheetData d) {
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: MessLifeColors.border),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        children: [
-          Container(
-            decoration:
-            const BoxDecoration(gradient: MessLifeColors.headerGradient),
-            child: RingsOverlay(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'THIS MONTH',
-                            style: TextStyle(
-                              color: Color(0x8CFFFFFF),
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.8,
-                            ),
-                          ),
-                          SizedBox(height: 3),
-                          Text(
-                            'All Members',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 19,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0x1FFFFFFF),
-                        borderRadius: BorderRadius.circular(99),
-                        border: Border.all(color: const Color(0x24FFFFFF)),
-                      ),
-                      child: Text(
-                        '${d.rows.length} ${d.rows.length == 1 ? 'member' : 'members'}',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          const ColoredBox(
-            color: MessLifeColors.paleGreen,
-            child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
-                children: [
-                  Expanded(flex: 3, child: TableHeading('NAME')),
-                  Expanded(child: TableHeading('MEALS', right: true)),
-                  Expanded(child: TableHeading('COST', right: true)),
-                ],
-              ),
-            ),
-          ),
-          for (var i = 0; i < d.rows.length; i++) _memberRow(d.rows[i], i, d),
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 10, 16, 14),
-            child: Text(
-              'Tap a member to see the day-by-day sheet.',
-              style: TextStyle(
-                color: MessLifeColors.textSecondary,
-                fontSize: 11.5,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _memberRow(_Row r, int i, _SheetData d) {
-    return InkWell(
-      onTap: () => _showMember(r, d),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-        color: r.isMe
-            ? MessLifeColors.mintTint
-            : i.isOdd
-            ? MessLifeColors.alternateSurface
-            : Colors.white,
-        child: Row(
-          children: [
-            Expanded(
-              flex: 3,
-              child: Row(
-                children: [
-                  Container(
-                    width: 28,
-                    height: 28,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: r.isMe
-                          ? MessLifeColors.primary
-                          : MessLifeColors.mintTint,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      r.name.characters.first.toUpperCase(),
-                      style: TextStyle(
-                        color: r.isMe ? Colors.white : MessLifeColors.primary,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text.rich(
-                      TextSpan(
-                        text: r.name,
-                        style: TextStyle(
-                          color: MessLifeColors.textPrimary,
-                          fontSize: 13,
-                          fontWeight:
-                          r.isMe ? FontWeight.w800 : FontWeight.w600,
-                        ),
-                        children: [
-                          if (r.isMe)
-                            const TextSpan(
-                              text: ' · YOU',
-                              style: TextStyle(
-                                color: MessLifeColors.textSecondary,
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                        ],
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(child: RightCell(_fmt(r.meals), weight: FontWeight.w500)),
-            Expanded(child: RightCell(_taka(r.cost))),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Day-by-day table: breakfast / lunch / dinner (+ guests) and the day total.
-  Widget _dailyTable(List<_Day> days, List<String> slots) {
-    if (days.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 14),
-        child: Center(
-          child: Text(
-            'No meals recorded this month',
-            style: TextStyle(
-              color: MessLifeColors.textSecondary,
-              fontSize: 12.5,
-            ),
-          ),
-        ),
-      );
-    }
-
-    final guests = days.any((d) => d.guest > 0);
-    final total = days.fold<double>(0, (a, d) => a + d.total);
-
-    Widget cell(
-        String t, {
-          int flex = 1,
-          bool head = false,
-          bool bold = false,
-          TextAlign align = TextAlign.center,
-          Color? color,
-        }) =>
-        Expanded(
-          flex: flex,
-          child: Text(
-            t,
-            textAlign: align,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: color ??
-                  (head
-                      ? MessLifeColors.textSecondary
-                      : MessLifeColors.textPrimary),
-              fontSize: head ? 10 : 12,
-              letterSpacing: head ? 0.6 : 0,
-              fontWeight: head || bold ? FontWeight.w800 : FontWeight.w600,
-            ),
-          ),
-        );
-
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
-      child: Column(
-        children: [
-          ColoredBox(
-            color: MessLifeColors.paleGreen,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              child: Row(
-                children: [
-                  cell('DATE', flex: 2, head: true, align: TextAlign.left),
-                  for (final k in slots) cell(_slotShort[k]!, head: true),
-                  if (guests) cell('GUEST', head: true),
-                  cell('TOTAL', head: true),
-                ],
-              ),
-            ),
-          ),
-          for (var i = 0; i < days.length; i++)
-            Container(
-              color: i.isOdd ? MessLifeColors.alternateSurface : Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              child: Row(
-                children: [
-                  cell(
-                    '${_weekdays[days[i].date.weekday - 1]} ${days[i].date.day}',
-                    flex: 2,
-                    align: TextAlign.left,
-                  ),
-                  for (final k in slots) cell(_fmt(days[i].slots[k] ?? 0)),
-                  if (guests) cell(_fmt(days[i].guest)),
-                  cell(
-                    _fmt(days[i].total),
-                    bold: true,
-                    color: MessLifeColors.primary,
-                  ),
-                ],
-              ),
-            ),
-          Container(
-            color: MessLifeColors.mintTint,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
             child: Row(
               children: [
-                const Expanded(
-                  child: Text(
-                    'TOTAL MEALS',
-                    style: TextStyle(
-                      color: MessLifeColors.textPrimary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.6,
-                    ),
-                  ),
-                ),
-                Text(
-                  _fmt(total),
-                  style: const TextStyle(
+                const DecoratedBox(
+                  decoration: BoxDecoration(
                     color: MessLifeColors.primary,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w900,
+                    borderRadius: BorderRadius.all(Radius.circular(4)),
+                  ),
+                  child: SizedBox(width: 4, height: 16),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${view.title} — ${liveMonthLabel(_month).toUpperCase()}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: MessLifeColors.textPrimary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.7,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: Text(
+              hint,
+              style: const TextStyle(
+                color: MessLifeColors.textSecondary,
+                fontSize: 11.5,
+              ),
+            ),
+          ),
+          if (_saving)
+            const LinearProgressIndicator(
+              minHeight: 2,
+              color: MessLifeColors.primary,
+              backgroundColor: MessLifeColors.paleGreen,
+            )
+          else
+            const SizedBox(height: 2),
+          Table(
+            border: TableBorder.all(
+              color: MessLifeColors.border,
+              width: 0.8,
+            ),
+            columnWidths: const {0: FixedColumnWidth(78)},
+            defaultColumnWidth: const FlexColumnWidth(),
+            children: [headRow, ...bodyRows, footRow],
+          ),
         ],
       ),
+    );
+  }
+
+  Widget _valueCell({
+    required Widget Function(Widget, {double height, Color? bg, VoidCallback? onTap})
+    cell,
+    required Widget Function(String, {bool head, bool bold, Color? color}) text,
+    required double value,
+    required bool blank,
+    required Color muted,
+    required VoidCallback? onTap,
+  }) {
+    return cell(
+      text(
+        blank ? '' : _fmt(value),
+        bold: value > 0,
+        color: value > 0 ? MessLifeColors.primary : muted,
+      ),
+      onTap: onTap,
+    );
+  }
+}
+
+// ───────── Cell editor ─────────
+
+class _CellDialog extends StatefulWidget {
+  const _CellDialog({
+    required this.title,
+    required this.subtitle,
+    required this.initial,
+  });
+
+  final String title;
+  final String subtitle;
+  final double initial;
+
+  @override
+  State<_CellDialog> createState() => _CellDialogState();
+}
+
+class _CellDialogState extends State<_CellDialog> {
+  late double _v = widget.initial;
+
+  void _set(double v) => setState(() => _v = v.clamp(0.0, 10.0).toDouble());
+
+  Widget _step(IconData icon, VoidCallback onTap, {bool filled = false}) {
+    return Material(
+      color: filled ? MessLifeColors.primary : Colors.white,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Container(
+          width: 46,
+          height: 46,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: filled ? MessLifeColors.primary : MessLifeColors.border,
+            ),
+          ),
+          child: Icon(
+            icon,
+            size: 22,
+            color: filled ? Colors.white : MessLifeColors.textPrimary,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            widget.title,
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            widget.subtitle,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: MessLifeColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              _step(Icons.remove_rounded, () => _set(_v - 1)),
+              SizedBox(
+                width: 72,
+                child: Text(
+                  _fmt(_v),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: MessLifeColors.textPrimary,
+                    fontSize: 28,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+              ),
+              _step(Icons.add_rounded, () => _set(_v + 1), filled: true),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final n in const [0, 1, 2, 3])
+                GestureDetector(
+                  onTap: () => _set(n.toDouble()),
+                  child: Container(
+                    width: 44,
+                    height: 36,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color:
+                      _v == n ? const Color(0xFFDDF0E6) : Colors.white,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: _v == n
+                            ? MessLifeColors.primary
+                            : MessLifeColors.border,
+                      ),
+                    ),
+                    child: Text(
+                      '$n',
+                      style: TextStyle(
+                        color: _v == n
+                            ? MessLifeColors.primary
+                            : MessLifeColors.textPrimary,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(_v),
+          child: const Text(
+            'Save',
+            style: TextStyle(fontWeight: FontWeight.w800),
+          ),
+        ),
+      ],
     );
   }
 }

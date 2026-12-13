@@ -1,9 +1,12 @@
 // File: lib/screens/dashboard_screen/dashboard_page.dart
+import 'dart:async' show StreamSubscription;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/mess_info.dart';
 import '../../services/auth_service.dart';
+import '../../services/feed_service.dart';
 import '../../services/live_mess.dart';
 import '../../services/user_service.dart';
 import '../activity_notices_screen.dart';
@@ -44,6 +47,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
   /// First name of the signed-in user (from Firestore users/{uid}).
   String _firstName = '';
 
+  /// Activity + notices that arrived since the user last opened the bell.
+  /// Live (FeedService.unreadCount); the red dot on the bell shows while > 0.
+  int _unread = 0;
+  StreamSubscription<int>? _unreadSub;
+
   MessInfo? get _m => widget.mess;
 
   /// Everything below is LIVE: LiveMess listens to Firestore and calls
@@ -58,15 +66,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
     LiveMess.instance.addListener(_onLive);
     LiveMess.instance.start();
     _loadProfile();
+    _watchUnread();
   }
 
   void _onLive() {
     if (mounted) setState(() {});
   }
 
+  void _watchUnread() {
+    final uid = AuthService.instance.currentUser?.uid;
+    if (uid == null) return;
+    _unreadSub = FeedService.instance.unreadCount(uid).listen((n) {
+      if (mounted) setState(() => _unread = n);
+    }, onError: (Object _) {});
+  }
+
   @override
   void dispose() {
     LiveMess.instance.removeListener(_onLive);
+    _unreadSub?.cancel();
     _scroll.dispose();
     super.dispose();
   }
@@ -191,8 +209,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                   context,
                                   messName: d?.messName ?? _m?.name,
                                 ),
-                                // Bell -> Activity & Notices
+                                // Bell -> Activity & Notices. The red dot is
+                                // real: it shows only while something new waits.
                                 onNotifications: _openNotices,
+                                notificationDot: _unread > 0,
                               ),
                               const SizedBox(height: 18),
                               if (d == null) _stateCard() else ..._content(d),
