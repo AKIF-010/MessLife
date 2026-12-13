@@ -196,6 +196,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                     (_loading ? 'Loading…' : 'No mess'),
                                 memberCount:
                                 d?.members.length ?? _m?.memberCount,
+                                messCode: d?.code ?? _m?.code,
                                 costCard: d == null
                                     ? null
                                     : MessCostCard(

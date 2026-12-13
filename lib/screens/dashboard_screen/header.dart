@@ -1,5 +1,6 @@
-// File: lib/screens/dashboard_screen/header.dart
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'cells.dart';
 import 'formatters.dart';
@@ -45,7 +46,9 @@ class HeaderIcon extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: const Color(0xFFFF6B6B),
                     shape: BoxShape.circle,
-                    border: Border.all(color: MessLifeColors.navySecondary),
+                    border: Border.all(
+                      color: MessLifeColors.navySecondary,
+                    ),
                   ),
                 ),
               ),
@@ -87,7 +90,11 @@ class StatusDot extends StatelessWidget {
         color: MessLifeColors.brandGreen,
         shape: BoxShape.circle,
         boxShadow: [
-          BoxShadow(color: Color(0x6611CE7E), blurRadius: 6, spreadRadius: 1),
+          BoxShadow(
+            color: Color(0x6611CE7E),
+            blurRadius: 6,
+            spreadRadius: 1,
+          ),
         ],
       ),
     );
@@ -105,6 +112,7 @@ class DashboardHeader extends StatelessWidget {
     required this.messName,
     this.memberCount,
     this.costCard,
+    this.messCode,
     this.onMenu,
     this.onNotifications,
     this.notificationDot = true,
@@ -118,15 +126,15 @@ class DashboardHeader extends StatelessWidget {
   /// Null while loading: the members pill is hidden.
   final int? memberCount;
   final Widget? costCard;
+  final String? messCode;
 
-  /// Called when the ☰ button is tapped (opens the side menu).
+  /// Called when the menu button is tapped.
   final VoidCallback? onMenu;
 
-  /// Called when the 🔔 button is tapped (opens Activity & Notices).
+  /// Called when the notification button is tapped.
   final VoidCallback? onNotifications;
 
-  /// The small red dot on the bell. (Pass false once you know there is
-  /// nothing new.)
+  /// The small red dot on the bell.
   final bool notificationDot;
 
   static const double _overlap = 46;
@@ -162,7 +170,10 @@ class DashboardHeader extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  HeaderIcon(icon: Icons.menu_rounded, onTap: onMenu),
+                  HeaderIcon(
+                    icon: Icons.menu_rounded,
+                    onTap: onMenu,
+                  ),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
@@ -179,7 +190,9 @@ class DashboardHeader extends StatelessWidget {
                         ),
                         const SizedBox(height: 1),
                         Text(
-                          firstName.isEmpty ? 'Welcome!' : 'Welcome, $firstName!',
+                          firstName.isEmpty
+                              ? 'Welcome!'
+                              : 'Welcome, $firstName!',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -209,6 +222,8 @@ class DashboardHeader extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 16),
+
+              // Mess name, member count and mess code in one row.
               Row(
                 children: [
                   Flexible(
@@ -243,6 +258,7 @@ class DashboardHeader extends StatelessWidget {
                       ),
                     ),
                   ),
+
                   if (memberCount != null) ...[
                     const SizedBox(width: 8),
                     HeaderPill(
@@ -267,8 +283,51 @@ class DashboardHeader extends StatelessWidget {
                       ),
                     ),
                   ],
+
+                  if (messCode != null && messCode!.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        Clipboard.setData(
+                          ClipboardData(text: messCode!),
+                        );
+
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            const SnackBar(
+                              content: Text('Mess code copied'),
+                            ),
+                          );
+                      },
+                      child: HeaderPill(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              messCode!,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 1.2,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const Icon(
+                              Icons.copy_rounded,
+                              size: 14,
+                              color: MessLifeColors.mint,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
+
               const SizedBox(height: 16),
               if (costCard != null) costCard!,
               if (costCard == null) const SizedBox(height: 4),
@@ -349,7 +408,10 @@ class MessCostCard extends StatelessWidget {
                   valueColor: const Color(0xFFFF6B6B),
                 ),
                 const VerticalDividerCell(),
-                MetricCell(label: 'MEALS', value: formatMeals(meals)),
+                MetricCell(
+                  label: 'MEALS',
+                  value: formatMeals(meals),
+                ),
                 const VerticalDividerCell(),
                 MetricCell(
                   label: 'MEAL RATE',
@@ -360,7 +422,10 @@ class MessCostCard extends StatelessWidget {
             const Divider(height: 1, color: Color(0x1AFFFFFF)),
             Row(
               children: [
-                MetricCell(label: 'TOTAL DEPOSIT', value: formatTaka(deposit)),
+                MetricCell(
+                  label: 'TOTAL DEPOSIT',
+                  value: formatTaka(deposit),
+                ),
                 const VerticalDividerCell(),
                 MetricCell(
                   label: 'NET BALANCE',
