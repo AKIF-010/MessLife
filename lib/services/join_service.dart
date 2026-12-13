@@ -173,7 +173,8 @@ class JoinService {
         'responded_by': null,
         'rejection_reason': null,
         'merged_dummy_id': null,
-        'message': msg.isEmpty ? null : msg,
+        // ফাঁকা হলে এই key ই লেখা হয় না (null লিখলে rules এ আটকে যায়)
+        if (msg.isNotEmpty) 'message': msg,
         'desired_seat_id': null,
         'source': 'join_code',
       });

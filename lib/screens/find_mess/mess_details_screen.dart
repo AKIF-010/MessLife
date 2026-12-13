@@ -4,6 +4,10 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../services/auth_flow.dart';
+import '../../services/chat_live.dart';
+import '../chats_screen.dart' show openChatRoom;
+
 typedef Data = Map<String, dynamic>;
 
 const _deep = Color(0xFF0A2E3B);
@@ -16,6 +20,8 @@ String _money(num v) =>
     '৳${v.round().toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (_) => ',')}';
 
 /// Public details of one mess: mess_public, to_let_posts and reviews.
+/// Guests can look around; chatting with the admin or requesting a seat
+/// asks them to sign in first.
 class MessDetailsScreen extends StatefulWidget {
   const MessDetailsScreen({super.key, required this.messId, this.distance});
   final String messId;
@@ -42,12 +48,71 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
   int _photo = 0;
   bool _sending = false;
 
-  void _say(String t) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+  void _say(String t) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(t)));
+  }
+
+  // ───────── chat with the admin (login first) ─────────
+
+  Future<void> _chatOwner(Data mess) async {
+    if (_sending) return;
+    // not signed in -> Login (-> verify -> registration), then back to this page
+    final ok = await AuthFlow.ensureReady(context, reasonKey: 'reasonChat');
+    if (!ok || !mounted) return;
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    final adminId = '${mess['admin_id'] ?? ''}';
+    final adminName = '${mess['admin_first_name'] ?? ''}'.trim().isEmpty
+        ? 'Admin'
+        : '${mess['admin_first_name']}'.trim();
+    if (adminId.isEmpty) return _say('This mess has no admin to chat with yet.');
+    if (adminId == user.uid) return _say('This is your own mess.');
+
+    setState(() => _sending = true);
+    try {
+      ChatLive.instance.start();
+      final me = (await _db.collection('users').doc(user.uid).get()).data() ?? {};
+      var myName = '${me['first_name'] ?? ''} ${me['last_name'] ?? ''}'.trim();
+      if (myName.isEmpty) myName = 'User';
+
+      final roomId = await ChatLive.instance.ensureExternalChat(
+        messId: widget.messId,
+        messName: '${mess['mess_name'] ?? ''}',
+        adminId: adminId,
+        adminName: adminName,
+        myName: myName,
+      );
+      if (!mounted) return;
+      await openChatRoom(
+        context,
+        roomId: roomId,
+        title: adminName,
+        names: {user.uid: myName, adminId: adminName},
+      );
+    } on FirebaseException catch (e) {
+      _say(e.code == 'unavailable'
+          ? 'No connection. Check your internet.'
+          : 'Could not open the chat (${e.code}).');
+    } catch (e) {
+      _say('Could not open the chat.');
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  // ───────── request a seat (login first) ─────────
 
   Future<void> _requestSeat(Data mess) async {
+    if (_sending) return;
+    final ok = await AuthFlow.ensureReady(context, reasonKey: 'reasonJoin');
+    if (!ok || !mounted) return;
     final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return _say('Please log in first.');
+    if (user == null) return;
+
     setState(() => _sending = true);
     try {
       final userRef = _db.collection('users').doc(user.uid);
@@ -83,9 +148,9 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
         })
         ..update(userRef, {'pending_request_id': req.id});
       await batch.commit();
-      if (mounted) _say('Request sent.');
+      _say('Request sent.');
     } on FirebaseException catch (e) {
-      if (mounted) _say('Could not send request (${e.code}).');
+      _say('Could not send request (${e.code}).');
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -222,7 +287,8 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
                     color: _deep)),
           ),
           const Icon(Icons.star_rounded, color: Colors.orange, size: 18),
-          Text(' ${rating.toStringAsFixed(1)} (${(m['review_count'] ?? 0).round()})'),
+          Text(
+              ' ${rating.toStringAsFixed(1)} (${((m['review_count'] ?? 0) as num).round()})'),
         ]),
         Text('${m['area_name'] ?? ''}', style: const TextStyle(color: _grey)),
         const SizedBox(height: 12),
@@ -234,8 +300,10 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
               borderRadius: BorderRadius.circular(12)),
           child: Row(children: [
             stat(_money(rent), 'RENT /MO'),
-            stat('${(m['available_seat_count'] ?? 0).round()} free', 'SEATS'),
-            stat('${(m['total_active_members'] ?? 0).round()}', 'MEMBERS'),
+            stat('${((m['available_seat_count'] ?? 0) as num).round()} free',
+                'SEATS'),
+            stat('${((m['total_active_members'] ?? 0) as num).round()}',
+                'MEMBERS'),
             stat('${m['gender_type'] ?? '-'}'.toUpperCase(), 'FOR'),
           ]),
         ),
@@ -248,14 +316,17 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
     margin: const EdgeInsets.only(bottom: 12),
     child: Padding(
       padding: const EdgeInsets.all(16),
-      child:
-      Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Text(title,
-            style: const TextStyle(
-                fontSize: 12, fontWeight: FontWeight.w800, color: _grey)),
-        const SizedBox(height: 8),
-        child,
-      ]),
+      child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title,
+                style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: _grey)),
+            const SizedBox(height: 8),
+            child,
+          ]),
     ),
   );
 
@@ -281,8 +352,12 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
   Widget _rooms() => FutureBuilder<QuerySnapshot<Data>>(
     future: _posts,
     builder: (context, s) {
-      if (s.hasError) return const Center(child: Text('Could not load rooms.'));
-      if (!s.hasData) return const Center(child: CircularProgressIndicator());
+      if (s.hasError) {
+        return const Center(child: Text('Could not load rooms.'));
+      }
+      if (!s.hasData) {
+        return const Center(child: CircularProgressIndicator());
+      }
       final posts = s.data!.docs.map((d) => d.data()).toList();
       if (posts.isEmpty) {
         return const Center(child: Text('No seats are listed right now.'));
@@ -327,9 +402,12 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
       if (s.hasError) {
         return const Center(child: Text('Log in to see reviews.'));
       }
-      if (!s.hasData) return const Center(child: CircularProgressIndicator());
+      if (!s.hasData) {
+        return const Center(child: CircularProgressIndicator());
+      }
       final list = s.data!.docs.map((d) => d.data()).toList()
-        ..sort((a, b) => '${b['timestamp']}'.compareTo('${a['timestamp']}'));
+        ..sort(
+                (a, b) => '${b['timestamp']}'.compareTo('${a['timestamp']}'));
       if (list.isEmpty) return const Center(child: Text('No reviews yet.'));
       num stars(Data r) => (r['ratings']?['overall'] ?? 0) as num;
       return ListView(padding: const EdgeInsets.all(16), children: [
@@ -343,7 +421,8 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
                   child: LinearProgressIndicator(
                     color: Colors.orange,
                     backgroundColor: _line,
-                    value: list.where((r) => stars(r).round() == n).length /
+                    value:
+                    list.where((r) => stars(r).round() == n).length /
                         list.length,
                   ),
                 ),
@@ -365,7 +444,7 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
       child: Row(children: [
         Expanded(
           child: OutlinedButton.icon(
-            onPressed: () => _say('Owner chat is not connected yet.'),
+            onPressed: _sending ? null : () => _chatOwner(m),
             icon: const Icon(Icons.chat_bubble_outline),
             label: const Text('Chat Owner'),
           ),
@@ -377,7 +456,7 @@ class _MessDetailsScreenState extends State<MessDetailsScreen> {
             onPressed: _sending || m['is_to_let_open'] != true
                 ? null
                 : () => _requestSeat(m),
-            child: Text(_sending ? 'Sending…' : 'Request a Seat →'),
+            child: Text(_sending ? 'Please wait…' : 'Request a Seat →'),
           ),
         ),
       ]),

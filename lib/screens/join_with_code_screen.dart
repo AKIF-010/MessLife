@@ -11,7 +11,7 @@ import '../services/auth_service.dart';
 import '../services/join_service.dart';
 import '../widgets/busy_overlay.dart';
 import '../widgets/common_widgets.dart';
-
+import 'package:flutter/foundation.dart' show debugPrint;   // ফাইলের উপরে
 class JoinWithCodeScreen extends StatefulWidget {
   const JoinWithCodeScreen({super.key});
 
@@ -33,11 +33,14 @@ class _JoinWithCodeScreenState extends State<JoinWithCodeScreen> {
   }
 
   String _explain(Object e) {
+    debugPrint('join error: $e');
     if (e is JoinException) return e.message;
     if (e is TimeoutException) return 'Taking too long. Check your internet and try again.';
     if (e is FirebaseException) {
       if (e.code == 'unavailable') return 'No connection. Check your internet.';
-      if (e.code == 'permission-denied') return 'Not allowed. Finish your profile setup and try again.';
+      if (e.code == 'permission-denied') {
+        return 'The server did not accept this request. Please try again later.';
+      }
       return 'Something went wrong (${e.code}).';
     }
     return 'Something went wrong. Please try again.';

@@ -13,7 +13,7 @@ import 'chats_screen.dart';
 import 'create_mess_screen.dart';
 import 'dashboard_screen.dart';
 import 'guest_dashboard_screen.dart';
-import 'placeholder_screens.dart';
+import 'find_mess/find_mess_screen.dart';
 import 'settings_screen.dart';
 import '../widgets/busy_overlay.dart';
 import 'join_with_code_screen.dart';

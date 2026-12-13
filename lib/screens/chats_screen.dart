@@ -1132,3 +1132,27 @@ class _Bubble extends StatelessWidget {
     );
   }
 }
+/// Find Mess থেকে সরাসরি একটা চ্যাট খোলার জন্য
+Future<void> openChatRoom(
+    BuildContext context, {
+      required String roomId,
+      required String title,
+      required Map<String, String> names,
+    }) {
+  final chat = _Chat(
+    id: roomId,
+    roomId: roomId,
+    type: 'external',
+    names: names,
+    name: title,
+    group: _Group.contact,
+    last: '',
+    time: '',
+    color: const Color(0xFF0E96A6),
+  );
+  return Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => _ConversationScreen(chat: chat, onNav: (_) {}),
+    ),
+  );
+}
